@@ -67,7 +67,9 @@ pub static FISH: &[Place] = &[
     Place { name: "Buccaneers' Haven", methods: &["Lantern harpoon (squid)"], modes: &["Powerfish"], extras: &[], returns: &[], side: false, fire: false },
 ];
 
+#[allow(dead_code)]
 pub static ORES: &[&str] = &["Clay", "Copper", "Tin", "Blurite", "Iron", "Silver", "Lead", "Coal", "Sandstone", "Gems", "Gold", "Granite", "Lovakite", "Mithril", "Adamantite", "Nickel", "Runite", "Amethyst"];
+#[allow(dead_code)]
 pub static MINES: &[(&str, &[&str])] = &[
     ("Auto-detect (stand at the rocks)", &[]),
     ("Al Kharid Mine", &["Amulet of Glory", "Ring of Dueling"]),
@@ -315,6 +317,7 @@ pub static ANVILS: &[Place] = &[
     Place { name: "Deepfin Point", methods: &[], modes: &[], extras: &[], returns: &["Sailors' Amulet"], side: true, fire: false },
 ];
 
+#[allow(dead_code)]
 pub static MINE_SITES: &[(&str, &[&str])] = &[
     ("Copper", &["Al Kharid Mine", "Battlefield mine (north)", "Cam Torum mine", "Camdozaal Mines", "Crash Site Cavern mine", "Dark beasts mine", "Dark Wizards' Tower mine", "Deepfin Point", "Desert Mining Camp mine", "Dwarven Mine", "Fremennik Isles mine (north-east)", "Hobgoblins mine (east)", "Hosidius Mine", "Lumbridge Swamp East Mine", "Menaphos mine", "Neitiznot mine", "Pandemonium Cave", "Piscarilius Mine", "Piscatoris Mine", "Port Khazard Mine", "Rimmington Mine", "River Kelda mine", "Ruins of Unkah mine", "Skeletal wyverns mine", "Soul Wars Lobby mine", "Tal Teklan mine", "Tutorial Island Mine", "Varrock East Mine"]),
     ("Tin", &["Al Kharid Mine", "Barbarian Village Mine", "Battlefield mine (south)", "Cam Torum mine", "Camdozaal Mines", "Crash Site Cavern mine", "Dark beasts mine", "Dark Wizards' Tower mine", "Deepfin Point", "Desert Mining Camp mine", "Dondakan's rock mine (east)", "Dwarven Mine", "Hobgoblins mine (east)", "Hosidius Mine", "Jatizso Mine", "Jatizso Surface Mine", "Lumbridge Swamp East Mine", "Menaphos mine", "Pandemonium Cave", "Piscarilius Mine", "Piscatoris Mine", "Port Khazard Mine", "Rimmington Mine", "Ruins of Unkah mine", "Soldiers mine", "Soul Wars Lobby mine", "Tutorial Island Mine", "Varrock East Mine", "Varrock West Mine"]),

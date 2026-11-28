@@ -825,6 +825,7 @@ impl eframe::App for BashApp {
                     }
                     launcher.ui(ctx);
                     launcher.output_windows(ctx);
+                    launcher.overlay_windows(ctx);
                     drew = launcher.wants_fast_repaint();
                 }
             }
@@ -845,7 +846,14 @@ impl eframe::App for BashApp {
                 // Idle frames follow input. A running script tails its log, so
                 // that case keeps a short refresh. Repainting the whole window
                 // many times a second is what flashed black under the cursor.
-                let wait = if drew || !self.centered { 100 } else { 1500 };
+                let dragging = self.launcher.as_ref().is_some_and(|launcher| launcher.overlay_dragging());
+                let wait = if dragging {
+                    16
+                } else if drew || !self.centered {
+                    100
+                } else {
+                    1500
+                };
                 ctx.request_repaint_after(Duration::from_millis(wait));
                 return;
             }

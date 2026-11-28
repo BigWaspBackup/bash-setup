@@ -24,11 +24,13 @@ use egui::{
 use crate::{
     agility,
     catalog::{self, RemoteScript, ScriptEntry},
-    scriptprofile,
     clients::{self, ClientWindow},
     log::log_line,
+    overlay::{self, BashLine, ClientPlace, Model, OverlayCommand, Style, Tone},
     paths::SimbaPaths,
-    profile, ui as chrome,
+    profile,
+    scriptprofile,
+    ui as chrome,
     versions,
 };
 
@@ -56,6 +58,63 @@ enum ExtraAction {
     InstallLib(String),
     Copied,
     CopyLogs,
+    ClearCrashes,
+}
+
+struct CleanupOffer {
+    label: String,
+    path: PathBuf,
+    bytes: u64,
+}
+
+fn directory_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn clear_directory(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(path).map_err(|error| error.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let child = entry.path();
+        let result = if child.is_dir() {
+            std::fs::remove_dir_all(&child)
+        } else {
+            std::fs::remove_file(&child)
+        };
+        result.map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes / GB)
+    } else {
+        format!("{:.0} MB", bytes / MB)
+    }
 }
 
 enum NetMsg {
@@ -100,8 +159,14 @@ struct Running {
     activity: String,
     /// Output that has not reached a newline yet. Status lines are pulled out of this.
     line_buf: String,
+    /// `#BASH stat` rows for the client overlay, in the order they were first reported.
+    stats: Vec<(String, String)>,
     /// The output window is closed, and the script keeps running.
     output_hidden: Arc<AtomicBool>,
+    /// The status panel on the client is collapsed to its tab.
+    overlay_hidden: Arc<AtomicBool>,
+    /// The overlay window has been owned by this run's RuneLite window.
+    overlay_owner_set: bool,
     /// Where the output window sits relative to its RuneLite window.
     anchor: OutputAnchor,
     /// Short Simba process that turns real input back on after a forced stop.
@@ -118,6 +183,21 @@ impl Running {
     fn active(&self) -> bool {
         self.child.is_some() || self.release.is_some()
     }
+}
+
+/// Sample overlay on a client. Its buttons do not talk to Simba.
+struct OverlayDemo {
+    hwnd: isize,
+    started: Instant,
+    base_secs: u64,
+    frozen: Option<u64>,
+    stopped: bool,
+    hidden: bool,
+    /// None until the first frame chooses a corner.
+    offset: Option<(i32, i32)>,
+    /// Dragging this preview updates the offset the next script will use.
+    writes_saved: bool,
+    owner_set: bool,
 }
 
 pub struct Launcher {
@@ -151,6 +231,9 @@ pub struct Launcher {
     discord_prompt_open: bool,
     settings_open: bool,
     repair_confirm: bool,
+    /// Large screenshot, video, or crash folders offered for cleanup. Empty hides the prompt.
+    cleanup: Vec<CleanupOffer>,
+    cleanup_asked: bool,
     /// "up_to_date", "available", "restart", "offline", or empty before the check.
     app_status: String,
     app_latest: String,
@@ -178,6 +261,34 @@ pub struct Launcher {
     play_seconds: HashMap<String, u64>,
     /// The script output window follows its RuneLite window.
     anchor_output: bool,
+    /// Show the status panel on the client a script is running on.
+    show_overlay: bool,
+    overlay_style: Style,
+    /// 0 is solid. Higher values show more of the game through the overlay.
+    overlay_transparency: u8,
+    /// Player-chosen overlay size in points. Zero means the automatic size.
+    overlay_size: [f32; 2],
+    /// Client-relative while anchored. Screen coordinates once unanchored.
+    overlay_offset: (i32, i32),
+    /// Follows the client. Unanchored, the panel can sit anywhere on the screen.
+    overlay_anchored: bool,
+    /// Row keys the player hid in Overlay settings.
+    overlay_hidden: Vec<String>,
+    overlay_settings: bool,
+    overlay_settings_owned: bool,
+    /// Screen position of the settings window. Ignored until it has been placed.
+    overlay_settings_at: (i32, i32),
+    overlay_settings_placed: bool,
+    /// Cursor offset inside the overlay while a drag is held, so the panel does not chase itself.
+    overlay_grab: Option<(i32, i32)>,
+    demo_grab: Option<(i32, i32)>,
+    settings_grab: Option<(i32, i32)>,
+    /// Cursor and size when a resize started, so the corner follows the pointer without shaking.
+    overlay_resize_grab: Option<(i32, i32, i32, i32)>,
+    demo_resize_grab: Option<(i32, i32, i32, i32)>,
+    overlay_dragging: bool,
+    /// Sample panel on a client, with no script running.
+    demo: Option<OverlayDemo>,
     theme: chrome::Theme,
     /// Virtual clicks inside the client. Stored in wasplib.json.
     remote_input: bool,
@@ -233,6 +344,8 @@ impl Launcher {
             discord_prompt_open: false,
             settings_open: false,
             repair_confirm: false,
+            cleanup: Vec::new(),
+            cleanup_asked: false,
             app_status: String::new(),
             app_latest: String::new(),
             logo: None,
@@ -256,6 +369,24 @@ impl Launcher {
             changelog_gen: 0,
             play_seconds,
             anchor_output: true,
+            show_overlay: false,
+            overlay_style: Style::Slim,
+            overlay_transparency: 0,
+            overlay_size: [0.0, 0.0],
+            overlay_offset: (overlay::DEFAULT_X, overlay::DEFAULT_Y),
+            overlay_anchored: true,
+            overlay_hidden: Vec::new(),
+            overlay_settings: false,
+            overlay_settings_owned: false,
+            overlay_settings_at: (0, 0),
+            overlay_settings_placed: false,
+            overlay_grab: None,
+            demo_grab: None,
+            overlay_resize_grab: None,
+            demo_resize_grab: None,
+            settings_grab: None,
+            overlay_dragging: false,
+            demo: None,
             theme: chrome::Theme::Dark,
             remote_input: true,
             block_real_input: true,
@@ -273,10 +404,16 @@ impl Launcher {
     pub fn wants_fast_repaint(&self) -> bool {
         self.loading
             || self.script_running()
+            || self.demo.is_some()
             || self.releases_loading
             || !self.installing_lib.is_empty()
             || self.discord_pending
             || self.changelog_loading
+            || self.overlay_dragging
+    }
+
+    pub fn overlay_dragging(&self) -> bool {
+        self.overlay_dragging
     }
 
     pub fn start(&mut self) {
@@ -287,6 +424,15 @@ impl Launcher {
         let state = crate::state::BashState::load(&self.paths.state_file());
         self.favorites = state.favorites;
         self.anchor_output = state.anchor_output;
+        self.show_overlay = state.show_overlay;
+        self.overlay_style = Style::from_saved(&state.overlay_style);
+        self.overlay_transparency = state.overlay_transparency.min(overlay::MAX_TRANSPARENCY);
+        self.overlay_size = [state.overlay_w, state.overlay_h];
+        self.overlay_offset = (state.overlay_x, state.overlay_y);
+        self.overlay_anchored = state.overlay_anchored;
+        self.overlay_hidden = state.overlay_hidden;
+        self.overlay_settings_placed = state.overlay_settings_set;
+        self.overlay_settings_at = (state.overlay_settings_x, state.overlay_settings_y);
         self.theme = chrome::Theme::from_saved(&state.theme);
         let remote = crate::wasplib::load(&self.paths.wasplib_config());
         let recording = crate::wasplib::load_recording(&self.paths.wasplib_config());
@@ -582,15 +728,17 @@ impl Launcher {
                 {
                     changed = true;
                 }
-                ui.add_space(4.0);
-                let note = "The output window follows the RuneLite window it belongs to. Turn this off to leave the output window where you place it.";
-                let galley = egui::WidgetText::from(RichText::new(note).weak().size(12.0)).into_galley(
-                    ui,
-                    Some(egui::TextWrapMode::Wrap),
-                    440.0,
-                    egui::TextStyle::Body,
-                );
-                ui.add(Label::new(galley));
+                ui.add_space(8.0);
+                if ui.checkbox(&mut self.show_overlay, "Show BASH Overlay when script is running").changed() {
+                    if !self.show_overlay {
+                        self.demo = None;
+                        self.overlay_settings = false;
+                        for run in &mut self.runs {
+                            run.overlay_owner_set = false;
+                        }
+                    }
+                    changed = true;
+                }
                 ui.add_space(10.0);
 
                 ui.label(RichText::new("Privacy").strong());
@@ -598,7 +746,7 @@ impl Launcher {
                     self.save_anonymous();
                 }
                 ui.add_space(4.0);
-                let privacy = "RuneLite account names are shown as Hidden in the client list, running panel, output window, and logs.";
+                let privacy = "RuneLite account names are shown as Hidden in the client list, running panel, output window, overlay, and logs.";
                 let galley = egui::WidgetText::from(RichText::new(privacy).weak().size(12.0)).into_galley(
                     ui,
                     Some(egui::TextWrapMode::Wrap),
@@ -677,7 +825,7 @@ impl Launcher {
                 ui.label(RichText::new("Folders").strong());
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Script screenshots").on_hover_text("Screenshots saved by scripts").clicked() {
-                        action = Some(ExtraAction::Open(self.paths.screenshots()));
+                        action = Some(ExtraAction::Open(self.paths.data().join("BashLib").join("screenshots")));
                     }
                     if ui.button("Simba folder").clicked() {
                         action = Some(ExtraAction::Open(self.paths.root.clone()));
@@ -736,13 +884,16 @@ impl Launcher {
                 );
                 ui.add(Label::new(galley));
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Copy crash logs").clicked() {
                         ui.ctx().copy_text(crate::log::crash_report());
                         action = Some(ExtraAction::CopyLogs);
                     }
                     if ui.button("Open crash logs").clicked() {
                         action = Some(ExtraAction::Open(crate::log::crash_dir()));
+                    }
+                    if ui.button("Clear crash logs").clicked() {
+                        action = Some(ExtraAction::ClearCrashes);
                     }
                 });
                 ui.add_space(10.0);
@@ -786,7 +937,7 @@ impl Launcher {
             });
         self.settings_open = open;
         if changed {
-            self.save_anchor_setting();
+            self.save_window_settings();
         }
         if let Some(action) = action {
             self.run_extra(action);
@@ -820,10 +971,22 @@ impl Launcher {
         }
     }
 
-    fn save_anchor_setting(&self) {
+    fn save_window_settings(&self) {
         let path = self.paths.state_file();
         let mut state = crate::state::BashState::load(&path);
         state.anchor_output = self.anchor_output;
+        state.show_overlay = self.show_overlay;
+        state.overlay_style = self.overlay_style.as_str().to_string();
+        state.overlay_transparency = self.overlay_transparency;
+        state.overlay_w = self.overlay_size[0];
+        state.overlay_h = self.overlay_size[1];
+        state.overlay_x = self.overlay_offset.0;
+        state.overlay_y = self.overlay_offset.1;
+        state.overlay_anchored = self.overlay_anchored;
+        state.overlay_hidden = self.overlay_hidden.clone();
+        state.overlay_settings_set = self.overlay_settings_placed;
+        state.overlay_settings_x = self.overlay_settings_at.0;
+        state.overlay_settings_y = self.overlay_settings_at.1;
         let _ = state.save(&path);
     }
 
@@ -859,6 +1022,7 @@ impl Launcher {
             ExtraAction::InstallLib(name) => self.install_chosen_library(&name),
             ExtraAction::Copied => self.status = "Copied launcher details.".into(),
             ExtraAction::CopyLogs => self.status = "Copied crash logs. Paste them into Discord.".into(),
+            ExtraAction::ClearCrashes => self.clear_crash_logs(),
         }
     }
 
@@ -1090,6 +1254,96 @@ impl Launcher {
         self.status = "Cleared the Simba cache.".into();
     }
 
+    fn clear_crash_logs(&mut self) {
+        if !chrome::ask_yes_no("Delete the saved crash logs?\n\nCopy them first if you still need to send them.") {
+            return;
+        }
+        let dir = crate::log::crash_dir();
+        if let Err(error) = clear_directory(&dir) {
+            self.status = format!("Could not clear crash logs: {error}");
+            return;
+        }
+        self.status = "Cleared the crash logs.".into();
+    }
+
+    fn offer_cleanup(&mut self) {
+        if self.cleanup_asked {
+            return;
+        }
+        self.cleanup_asked = true;
+        let screenshots = 500 * 1024 * 1024;
+        let videos = 1024 * 1024 * 1024;
+        let crashes = 20 * 1024 * 1024;
+        let mut offers = Vec::new();
+        let shots = self.paths.data().join("BashLib").join("screenshots");
+        let videos_dir = self.paths.data().join("BashLib").join("videos");
+        let crash_dir = crate::log::crash_dir();
+        for (label, path, limit) in [
+            ("Screenshots", shots, screenshots),
+            ("Videos", videos_dir, videos),
+            ("Crash logs", crash_dir, crashes),
+        ] {
+            let bytes = directory_bytes(&path);
+            if bytes >= limit {
+                offers.push(CleanupOffer {
+                    label: label.to_string(),
+                    path,
+                    bytes,
+                });
+            }
+        }
+        self.cleanup = offers;
+    }
+
+    fn cleanup_window(&mut self, ctx: &egui::Context) {
+        if self.cleanup.is_empty() {
+            return;
+        }
+        let mut open = true;
+        let mut dismiss = false;
+        let mut cleaned = None;
+        egui::Window::new("Large folders")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label("These folders are large. Cleaning them is optional. The script keeps running either way.");
+                ui.add_space(8.0);
+                for offer in &self.cleanup {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}  {}", offer.label, format_bytes(offer.bytes)));
+                        if ui.button(format!("Clean {}", offer.label.to_lowercase())).clicked() {
+                            cleaned = Some(offer.path.clone());
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                if ui.button("Not now").clicked() {
+                    dismiss = true;
+                }
+            });
+        if let Some(path) = cleaned {
+            let label = self
+                .cleanup
+                .iter()
+                .find(|offer| offer.path == path)
+                .map(|offer| offer.label.clone())
+                .unwrap_or_else(|| "Folder".to_string());
+            match clear_directory(&path) {
+                Ok(()) => {
+                    self.cleanup.retain(|offer| offer.path != path);
+                    self.status = format!("Cleared {label}.");
+                }
+                Err(error) => self.status = format!("Could not clear {label}: {error}"),
+            }
+        }
+        if dismiss || !open {
+            self.cleanup.clear();
+        }
+    }
+
     fn install_runelite_profile(&mut self) {
         if profile::runelite_running()
             && !chrome::ask_yes_no("RuneLite must be closed before the profile can be installed.\n\nClose RuneLite now?")
@@ -1284,6 +1538,15 @@ impl Launcher {
                             .clicked()
                         {
                             run.output_hidden.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    if self.show_overlay && run.overlay_hidden.load(Ordering::Relaxed) {
+                        if ui
+                            .add_sized([ui.available_width(), 28.0], Button::new("Show overlay"))
+                            .on_hover_text("Show the status panel on the RuneLite client.")
+                            .clicked()
+                        {
+                            run.overlay_hidden.store(false, Ordering::Relaxed);
                         }
                     }
                 });
@@ -1886,6 +2149,7 @@ impl Launcher {
         self.changelog_window(ctx);
         self.settings_window(ctx);
         self.repair_window(ctx);
+        self.cleanup_window(ctx);
     }
 
     pub fn output_windows(&mut self, ctx: &egui::Context) {
@@ -2027,6 +2291,514 @@ impl Launcher {
                 run.anchor.output = Some((reported_x, seen_y.load(Ordering::Relaxed)));
             }
         }
+    }
+
+    pub fn overlay_windows(&mut self, ctx: &egui::Context) {
+        self.overlay_dragging = false;
+        let pixels_per_point = ctx.pixels_per_point();
+        let mut save = self.draw_live_overlays(ctx, pixels_per_point);
+        save |= self.draw_demo_overlay(ctx, pixels_per_point);
+        save |= self.draw_overlay_settings(ctx, pixels_per_point);
+        if save {
+            self.save_window_settings();
+        }
+    }
+
+    fn draw_live_overlays(&mut self, ctx: &egui::Context, pixels_per_point: f32) -> bool {
+        if !self.show_overlay {
+            for run in &mut self.runs {
+                run.overlay_owner_set = false;
+            }
+            return false;
+        }
+        let style = self.overlay_style;
+        let transparency = self.overlay_transparency;
+        let theme = self.theme;
+        let anonymous = self.anonymous;
+        let anchored = self.overlay_anchored;
+        let hidden = self.overlay_hidden.clone();
+        let mut offset = self.overlay_offset;
+        let saved_size = self.overlay_size;
+        let mut moved = false;
+        let mut save = false;
+        let mut open_settings = false;
+        let mut resize_done = false;
+        for run in &mut self.runs {
+            if !run.active() {
+                run.overlay_owner_set = false;
+                continue;
+            }
+            let client = match overlay::place_client(run.hwnd) {
+                ClientPlace::Open(client) => Some(client),
+                ClientPlace::Missing | ClientPlace::Minimized if anchored => {
+                    run.overlay_owner_set = false;
+                    continue;
+                }
+                _ => None,
+            };
+            let collapsed = run.overlay_hidden.load(Ordering::Relaxed);
+            let show_button = collapsed && matches!(style, Style::Bar | Style::Slim) && anchored;
+            let top_docked = overlay::banner_height(style).is_some() && anchored && !collapsed;
+            let dock_h = overlay::banner_height(style).unwrap_or(overlay::SLIM_H);
+            let auto = overlay::panel_size(style, false, &run.stats);
+            let chosen = overlay::chosen_size(saved_size, auto, false);
+            let ceiling = overlay::size_ceiling(if anchored { client } else { None }, pixels_per_point);
+            let open_points = overlay::fit_size(chosen, style, &run.stats, ceiling);
+            let points = if collapsed {
+                overlay::panel_size(style, true, &run.stats)
+            } else if top_docked {
+                client
+                    .as_ref()
+                    .map(|rect| overlay::top_dock(run.hwnd, rect, pixels_per_point, dock_h).1)
+                    .unwrap_or(open_points)
+            } else {
+                open_points
+            };
+            let expanded = overlay::window_px(open_points, pixels_per_point);
+            let panel = overlay::window_px(points, pixels_per_point);
+            let (origin, stored) = if anchored {
+                let Some(client) = client.as_ref() else {
+                    continue;
+                };
+                let stored = overlay::clamp_offset(offset, client, expanded);
+                let placed = if top_docked {
+                    overlay::top_dock(run.hwnd, client, pixels_per_point, dock_h).0
+                } else if show_button {
+                    overlay::clamp_offset((overlay::SHOW_X, overlay::SHOW_Y), client, panel)
+                } else {
+                    overlay::clamp_offset(stored, client, panel)
+                };
+                ((client.left + placed.0, client.top + placed.1), stored)
+            } else {
+                let placed = overlay::clamp_fully_on_screen(offset, panel);
+                (placed, placed)
+            };
+            let model = live_overlay_model(run, anonymous, style, transparency, points, &hidden);
+            let title = format!("BASH Overlay {}", run.id);
+            let (feedback, owned) = overlay::present(
+                ctx,
+                egui::ViewportId::from_hash_of(("bash-overlay", run.id)),
+                &title,
+                if anchored { run.hwnd } else { 0 },
+                theme,
+                origin,
+                model,
+                run.overlay_owner_set,
+                anchored,
+                if anchored { client } else { None },
+                panel,
+                &mut self.overlay_grab,
+                &mut self.overlay_resize_grab,
+            );
+            if owned {
+                run.overlay_owner_set = true;
+            }
+            match feedback.command {
+                OverlayCommand::Pause => run.ctrl.store(CTRL_PAUSE, Ordering::Relaxed),
+                OverlayCommand::Start => run.ctrl.store(CTRL_RESUME, Ordering::Relaxed),
+                OverlayCommand::Stop => run.stop.store(true, Ordering::Relaxed),
+                OverlayCommand::Hide => run.overlay_hidden.store(true, Ordering::Relaxed),
+                OverlayCommand::Show => run.overlay_hidden.store(false, Ordering::Relaxed),
+                OverlayCommand::Settings => open_settings = true,
+                OverlayCommand::None | OverlayCommand::Close | OverlayCommand::Style(_) => {}
+            }
+            if feedback.dragging || feedback.resizing {
+                self.overlay_dragging = true;
+            }
+            if let Some(screen) = feedback.screen {
+                if !top_docked {
+                    offset = if anchored {
+                        if let Some(client) = client.as_ref() {
+                            (screen.0 - client.left, screen.1 - client.top)
+                        } else {
+                            stored
+                        }
+                    } else {
+                        screen
+                    };
+                    moved = true;
+                }
+            }
+            if feedback.drag_done && !top_docked {
+                save = true;
+            }
+            if !show_button && overlay::banner_height(style).is_none() {
+                if let Some(size) = feedback.size {
+                    self.overlay_size = size;
+                }
+            }
+            resize_done |= feedback.resize_done;
+        }
+        if moved {
+            self.overlay_offset = offset;
+        }
+        if resize_done {
+            save = true;
+        }
+        if open_settings {
+            self.overlay_settings = true;
+        }
+        save
+    }
+
+    fn draw_demo_overlay(&mut self, ctx: &egui::Context, pixels_per_point: f32) -> bool {
+        if !self.show_overlay {
+            self.demo = None;
+            return false;
+        }
+        let mut demo = match self.demo.take() {
+            Some(demo) => demo,
+            None => return false,
+        };
+        let anchored = self.overlay_anchored;
+        let place = overlay::place_client(demo.hwnd);
+        if matches!(place, ClientPlace::Missing) {
+            self.status = "The preview client is no longer open.".into();
+            return false;
+        }
+        if matches!(place, ClientPlace::Minimized) && anchored {
+            demo.owner_set = false;
+            self.demo = Some(demo);
+            return false;
+        }
+        let client = match place {
+            ClientPlace::Open(client) => Some(client),
+            _ => None,
+        };
+        let style = self.overlay_style;
+        let collapsed = demo.hidden;
+        let stats = overlay::demo_stats();
+        let show_button = collapsed && matches!(style, Style::Bar | Style::Slim) && anchored;
+        let top_docked = overlay::banner_height(style).is_some() && anchored && !collapsed;
+        let dock_h = overlay::banner_height(style).unwrap_or(overlay::SLIM_H);
+        let auto = overlay::panel_size(style, false, &stats);
+        let chosen = overlay::chosen_size(self.overlay_size, auto, false);
+        let ceiling = overlay::size_ceiling(if anchored { client } else { None }, pixels_per_point);
+        let open_points = overlay::fit_size(chosen, style, &stats, ceiling);
+        let points = if collapsed {
+            overlay::panel_size(style, true, &stats)
+        } else if top_docked {
+            client
+                .as_ref()
+                .map(|rect| overlay::top_dock(demo.hwnd, rect, pixels_per_point, dock_h).1)
+                .unwrap_or(open_points)
+        } else {
+            open_points
+        };
+        let expanded = overlay::window_px(open_points, pixels_per_point);
+        let panel = overlay::window_px(points, pixels_per_point);
+        let base = demo.offset.unwrap_or(if anchored {
+            if demo.writes_saved {
+                self.overlay_offset
+            } else if let Some(client) = client.as_ref() {
+                overlay::alternate_offset(client, expanded)
+            } else {
+                self.overlay_offset
+            }
+        } else if demo.writes_saved {
+            self.overlay_offset
+        } else if let Some(client) = client.as_ref() {
+            let relative = overlay::alternate_offset(client, expanded);
+            (client.left + relative.0, client.top + relative.1)
+        } else {
+            self.overlay_offset
+        });
+        let stored = if anchored {
+            if let Some(client) = client.as_ref() {
+                overlay::clamp_offset(base, client, expanded)
+            } else {
+                base
+            }
+        } else {
+            overlay::clamp_fully_on_screen(base, panel)
+        };
+        demo.offset = Some(stored);
+        let origin = if anchored {
+            let Some(client) = client.as_ref() else {
+                self.demo = Some(demo);
+                return false;
+            };
+            let placed = if top_docked {
+                overlay::top_dock(demo.hwnd, client, pixels_per_point, dock_h).0
+            } else if show_button {
+                overlay::clamp_offset((overlay::SHOW_X, overlay::SHOW_Y), client, panel)
+            } else {
+                stored
+            };
+            (client.left + placed.0, client.top + placed.1)
+        } else {
+            stored
+        };
+        let account = self
+            .clients
+            .iter()
+            .find(|client| client.hwnd == demo.hwnd)
+            .map(|client| shown_account(self.anonymous, &client.account()))
+            .unwrap_or_else(|| "RuneLite".to_string());
+        let secs = demo.frozen.unwrap_or_else(|| demo.base_secs.saturating_add(demo.started.elapsed().as_secs()));
+        let (status, tone) = if demo.stopped {
+            ("Stopped".to_string(), Tone::Stopped)
+        } else if demo.frozen.is_some() {
+            ("Paused".to_string(), Tone::Paused)
+        } else {
+            (overlay::DEMO_STATUS.to_string(), Tone::Activity)
+        };
+        let model = Model {
+            account,
+            script: overlay::DEMO_SCRIPT.to_string(),
+            status,
+            tone,
+            runtime: overlay::format_runtime(secs),
+            stats,
+            start_enabled: demo.stopped || demo.frozen.is_some(),
+            pause_enabled: !demo.stopped && demo.frozen.is_none(),
+            stop_enabled: !demo.stopped,
+            stop_label: "Stop",
+            collapsed,
+            demo: true,
+            style,
+            transparency: self.overlay_transparency,
+            size: points,
+            hidden: self.overlay_hidden.clone(),
+        };
+        let (feedback, owned) = overlay::present(
+            ctx,
+            egui::ViewportId::from_hash_of(("bash-overlay", "preview")),
+            "BASH Overlay preview",
+            if anchored { demo.hwnd } else { 0 },
+            self.theme,
+            origin,
+            model,
+            demo.owner_set,
+            anchored,
+            if anchored { client } else { None },
+            panel,
+            &mut self.demo_grab,
+            &mut self.demo_resize_grab,
+        );
+        if owned {
+            demo.owner_set = true;
+        }
+        let mut save = false;
+        let mut close = false;
+        match feedback.command {
+            OverlayCommand::Pause => {
+                if demo.frozen.is_none() {
+                    demo.frozen = Some(demo.base_secs.saturating_add(demo.started.elapsed().as_secs()));
+                }
+            }
+            OverlayCommand::Start => {
+                let secs = demo.frozen.unwrap_or(demo.base_secs);
+                demo.base_secs = secs;
+                demo.started = Instant::now();
+                demo.frozen = None;
+                demo.stopped = false;
+            }
+            OverlayCommand::Stop => {
+                if !demo.stopped {
+                    let secs = demo.frozen.unwrap_or_else(|| demo.base_secs.saturating_add(demo.started.elapsed().as_secs()));
+                    demo.frozen = Some(secs);
+                    demo.stopped = true;
+                }
+            }
+            OverlayCommand::Hide => demo.hidden = true,
+            OverlayCommand::Show => demo.hidden = false,
+            OverlayCommand::Close => close = true,
+            OverlayCommand::Settings => self.overlay_settings = true,
+            OverlayCommand::Style(style) => {
+                self.overlay_style = style;
+                save = true;
+            }
+            OverlayCommand::None => {}
+        }
+        if feedback.dragging || feedback.resizing {
+            self.overlay_dragging = true;
+        }
+        if let Some(screen) = feedback.screen {
+            if !top_docked {
+                let next = if anchored {
+                    if let Some(client) = client.as_ref() {
+                        (screen.0 - client.left, screen.1 - client.top)
+                    } else {
+                        stored
+                    }
+                } else {
+                    screen
+                };
+                demo.offset = Some(next);
+                if demo.writes_saved {
+                    self.overlay_offset = next;
+                }
+            }
+        }
+        if feedback.drag_done && demo.writes_saved && !top_docked {
+            save = true;
+        }
+        if !show_button && overlay::banner_height(style).is_none() {
+            if let Some(size) = feedback.size {
+                self.overlay_size = size;
+            }
+        }
+        if feedback.resize_done && overlay::banner_height(style).is_none() {
+            save = true;
+        }
+        if !close {
+            self.demo = Some(demo);
+        }
+        save
+    }
+
+    fn draw_overlay_settings(&mut self, ctx: &egui::Context, pixels_per_point: f32) -> bool {
+        if !self.overlay_settings {
+            self.overlay_settings_owned = false;
+            return false;
+        }
+        let hwnd = if let Some(demo) = &self.demo {
+            demo.hwnd
+        } else if let Some(run) = self.runs.iter().find(|run| run.active()) {
+            run.hwnd
+        } else {
+            self.overlay_settings = false;
+            self.overlay_settings_owned = false;
+            return false;
+        };
+        let client = match overlay::place_client(hwnd) {
+            ClientPlace::Open(client) => client,
+            _ => {
+                self.overlay_settings_owned = false;
+                return false;
+            }
+        };
+        let style = self.overlay_style;
+        let collapsed = self.demo.as_ref().map(|demo| demo.hidden).unwrap_or_else(|| {
+            self.runs
+                .iter()
+                .find(|run| run.hwnd == hwnd && run.active())
+                .is_some_and(|run| run.overlay_hidden.load(Ordering::Relaxed))
+        });
+        let stats = if self.demo.is_some() {
+            overlay::demo_stats()
+        } else {
+            self.runs
+                .iter()
+                .find(|run| run.hwnd == hwnd && run.active())
+                .map(|run| run.stats.clone())
+                .unwrap_or_default()
+        };
+        let points = if collapsed {
+            overlay::panel_size(style, true, &stats)
+        } else if overlay::banner_height(style).is_some() && self.overlay_anchored {
+            let height = overlay::banner_height(style).unwrap_or(overlay::SLIM_H);
+            overlay::top_dock(hwnd, &client, pixels_per_point, height).1
+        } else {
+            overlay::chosen_size(self.overlay_size, overlay::panel_size(style, false, &stats), false)
+        };
+        let panel = overlay::window_px(points, pixels_per_point);
+        let gap = (8.0 * pixels_per_point).round() as i32;
+        let settings_px = (
+            (overlay::SETTINGS_W * pixels_per_point).round() as i32,
+            (overlay::SETTINGS_H * pixels_per_point).round() as i32,
+        );
+        let mut save_place = false;
+        if !self.overlay_settings_placed {
+            let overlay_screen = if self.overlay_anchored {
+                let relative = if collapsed && matches!(style, Style::Bar | Style::Slim) {
+                    (overlay::SHOW_X, overlay::SHOW_Y)
+                } else if overlay::banner_height(style).is_some() && self.overlay_anchored {
+                    let height = overlay::banner_height(style).unwrap_or(overlay::SLIM_H);
+                    overlay::top_dock(hwnd, &client, pixels_per_point, height).0
+                } else if let Some(offset) = self.demo.as_ref().and_then(|demo| demo.offset) {
+                    offset
+                } else {
+                    self.overlay_offset
+                };
+                let placed = overlay::clamp_offset(relative, &client, panel);
+                (client.left + placed.0, client.top + placed.1)
+            } else {
+                let abs = self.demo.as_ref().and_then(|demo| demo.offset).unwrap_or(self.overlay_offset);
+                overlay::clamp_to_screen(abs, panel)
+            };
+            self.overlay_settings_at = overlay::clamp_to_screen(
+                (overlay_screen.0, overlay_screen.1 + panel.1 + gap),
+                settings_px,
+            );
+            self.overlay_settings_placed = true;
+            save_place = true;
+        }
+        let origin = overlay::clamp_to_screen(self.overlay_settings_at, settings_px);
+        let (feedback, owned) = overlay::present_settings(
+            ctx,
+            self.theme,
+            0,
+            origin,
+            style,
+            self.overlay_transparency,
+            self.demo.is_some(),
+            self.overlay_settings_owned,
+            self.overlay_anchored,
+            self.overlay_hidden.clone(),
+            stats.clone(),
+            &mut self.settings_grab,
+        );
+        self.overlay_settings_owned = owned;
+        if feedback.dragging {
+            self.overlay_dragging = true;
+        }
+        if let Some(screen) = feedback.screen {
+            self.overlay_settings_at = screen;
+            save_place = true;
+        }
+        if feedback.anchored != self.overlay_anchored {
+            self.set_overlay_anchor(feedback.anchored, &client, panel);
+        }
+        if feedback.changed {
+            self.overlay_style = feedback.style;
+            self.overlay_transparency = feedback.transparency.min(overlay::MAX_TRANSPARENCY);
+            self.overlay_hidden = feedback.hidden;
+        }
+        if feedback.close_preview {
+            self.demo = None;
+        }
+        if feedback.close {
+            self.overlay_settings = false;
+            self.overlay_settings_owned = false;
+        }
+        feedback.save || save_place || feedback.drag_done
+    }
+
+    /// Switch between a client-relative overlay and a free-floating one.
+    fn set_overlay_anchor(&mut self, anchored: bool, client: &overlay::ClientRect, panel: (i32, i32)) {
+        if anchored == self.overlay_anchored {
+            return;
+        }
+        if anchored {
+            let relative = (self.overlay_offset.0 - client.left, self.overlay_offset.1 - client.top);
+            self.overlay_offset = overlay::clamp_offset(relative, client, panel);
+            if let Some(demo) = self.demo.as_mut() {
+                if let Some(abs) = demo.offset {
+                    demo.offset = Some(overlay::clamp_offset(
+                        (abs.0 - client.left, abs.1 - client.top),
+                        client,
+                        panel,
+                    ));
+                }
+            }
+        } else {
+            self.overlay_offset = (client.left + self.overlay_offset.0, client.top + self.overlay_offset.1);
+            if let Some(demo) = self.demo.as_mut() {
+                if let Some(relative) = demo.offset {
+                    demo.offset = Some((client.left + relative.0, client.top + relative.1));
+                }
+            }
+        }
+        self.overlay_anchored = anchored;
+        for run in &mut self.runs {
+            run.overlay_owner_set = false;
+        }
+        if let Some(demo) = self.demo.as_mut() {
+            demo.owner_set = false;
+        }
+        self.overlay_settings_owned = false;
     }
 
     fn refresh_clients(&mut self) {
@@ -2293,6 +3065,7 @@ impl Launcher {
             return;
         }
         let agility_account = self.agility_account.take();
+        self.offer_cleanup();
 
         let log_dir = self.paths.run_logs();
         if let Err(e) = std::fs::create_dir_all(&log_dir) {
@@ -2375,7 +3148,10 @@ impl Launcher {
                     booked: 0,
                     activity: String::new(),
                     line_buf: String::new(),
+                    stats: Vec::new(),
                     output_hidden: Arc::new(AtomicBool::new(false)),
+                    overlay_hidden: Arc::new(AtomicBool::new(false)),
+                    overlay_owner_set: false,
                     anchor: OutputAnchor::default(),
                     release: None,
                     release_at: None,
@@ -3341,11 +4117,14 @@ fn drain_output(run: &mut Running) {
     while let Some(pos) = run.line_buf.find('\n') {
         let line: String = run.line_buf.drain(..=pos).collect();
         let trimmed = line.trim_end_matches(['\r', '\n']).trim();
-        if let Some(status) = trimmed.strip_prefix("#BASH status") {
-            let text = status.trim();
-            run.activity = text.chars().take(80).collect();
-        } else {
-            log.push_str(&line);
+        match overlay::read_bash_line(trimmed) {
+            BashLine::Keep => log.push_str(&line),
+            BashLine::Drop => {}
+            BashLine::Status(text) => {
+                run.activity = text.chars().take(80).collect();
+            }
+            BashLine::Stat { label, value } => overlay::upsert_stat(&mut run.stats, &label, &value),
+            BashLine::Clear(label) => overlay::remove_stat(&mut run.stats, &label),
         }
     }
     if log.is_empty() {
@@ -3362,6 +4141,45 @@ fn drain_output(run: &mut Running) {
             cut += 1;
         }
         run.log_text.drain(..cut);
+    }
+}
+
+fn live_overlay_model(
+    run: &Running,
+    anonymous: bool,
+    style: Style,
+    transparency: u8,
+    size: [f32; 2],
+    hidden: &[String],
+) -> Model {
+    let stopping = run.stopping();
+    let paused = run.paused.load(Ordering::Relaxed);
+    let (status, tone) = if stopping {
+        ("Stopping".to_string(), Tone::Stopping)
+    } else if paused {
+        ("Paused".to_string(), Tone::Paused)
+    } else if !run.activity.is_empty() && !run.activity.eq_ignore_ascii_case("running") {
+        (run.activity.clone(), Tone::Activity)
+    } else {
+        ("Running".to_string(), Tone::Running)
+    };
+    Model {
+        account: shown_account(anonymous, &run.account),
+        script: run.name.clone(),
+        status,
+        tone,
+        runtime: overlay::format_runtime(run.started.elapsed().as_secs()),
+        stats: run.stats.clone(),
+        start_enabled: paused && !stopping,
+        pause_enabled: !paused && !stopping,
+        stop_enabled: !stopping,
+        stop_label: if stopping { "Stopping" } else { "Stop" },
+        collapsed: run.overlay_hidden.load(Ordering::Relaxed),
+        demo: false,
+        style,
+        transparency,
+        size,
+        hidden: hidden.to_vec(),
     }
 }
 

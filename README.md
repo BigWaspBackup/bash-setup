@@ -64,6 +64,19 @@ rust\target\release\bash-setup.exe   installer (GUI, or --silent)
 rust\target\release\BASH.exe         BASH Launcher 2.0
 ```
 
+Sign both files before uploading. Windows Defender treats the unsigned
+installer as a trojan. Use an Azure Trusted Signing account or an EV code
+signing certificate, then:
+
+```cmd
+set SIGN_THUMBPRINT=<sha1 thumbprint of the cert>
+powershell -File tools\sign-release.ps1
+```
+
+For Azure Trusted Signing, set `SIGN_METADATA` to the metadata json and
+`SIGN_DLIB` to `Azure.CodeSigning.Dlib.dll` instead of `SIGN_THUMBPRINT`.
+Ship the signed files only. Do not rebuild or patch them after signing.
+
 Publish **both** files as assets on a `bash-setup` GitHub release tagged `v2.0.0`
 (or later). The installer prefers a sibling `BASH.exe` when present, otherwise
 copies itself (it runs as the launcher when named `BASH.exe`). Installed copies

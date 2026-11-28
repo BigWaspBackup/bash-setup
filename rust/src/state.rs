@@ -93,6 +93,40 @@ pub struct BashState {
     /// The script output window follows the RuneLite window it belongs to.
     #[serde(default = "default_true")]
     pub anchor_output: bool,
+    /// A status panel is shown on the RuneLite window while a script runs.
+    /// Off until a later release turns the default on.
+    #[serde(default)]
+    pub show_overlay: bool,
+    /// "slim", "bar", or "card". Empty means Slim Bar.
+    #[serde(default)]
+    pub overlay_style: String,
+    /// The overlay follows the client. When false, its position is a screen coordinate.
+    #[serde(default = "default_true")]
+    pub overlay_anchored: bool,
+    /// The settings window has been given its own screen position.
+    #[serde(default)]
+    pub overlay_settings_set: bool,
+    /// Settings window top-left, in physical screen pixels.
+    #[serde(default)]
+    pub overlay_settings_x: i32,
+    #[serde(default)]
+    pub overlay_settings_y: i32,
+    /// Row keys hidden from the overlay. Empty shows every row.
+    #[serde(default)]
+    pub overlay_hidden: Vec<String>,
+    /// Overlay offset from the client top-left, in physical pixels.
+    #[serde(default = "default_overlay_x")]
+    pub overlay_x: i32,
+    #[serde(default = "default_overlay_y")]
+    pub overlay_y: i32,
+    /// 0 is solid. Higher values show more of the game through the overlay.
+    #[serde(default)]
+    pub overlay_transparency: u8,
+    /// Player-chosen overlay size in points. Zero means the automatic size.
+    #[serde(default)]
+    pub overlay_w: f32,
+    #[serde(default)]
+    pub overlay_h: f32,
     /// "dark" or "light". Empty means dark.
     #[serde(default)]
     pub theme: String,
@@ -103,6 +137,14 @@ pub struct BashState {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_overlay_x() -> i32 {
+    16
+}
+
+fn default_overlay_y() -> i32 {
+    48
 }
 
 impl BashState {

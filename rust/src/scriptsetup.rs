@@ -52,6 +52,11 @@ pub fn load(configs: &Path, script: &str, account: &str) -> HashMap<String, Stri
                     values.insert((*key).to_string(), value);
                 }
             }
+            if spec.kind == Kind::Mine {
+                crate::mining::absorb_section(&section, &mut values);
+                let antiban = ini_section(&text, &format!("{account}{}", crate::mining::ANTIBAN_SUFFIX));
+                crate::mining::absorb_section(&antiban, &mut values);
+            }
             if spec.kind == Kind::Salvage {
                 let boat = ini_section(&text, &format!("{account} Boat Setup"));
                 for key in crate::salvage::BOAT_KEYS {
@@ -100,8 +105,26 @@ pub fn save(configs: &Path, script: &str, account: &str, values: &HashMap<String
     }
     let path = configs.join("BASettings.ini");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let pairs: Vec<(&str, String)> = spec.keys.iter().filter_map(|key| stored(key, values)).collect();
+    let mut owned: Vec<(String, String)> = spec
+        .keys
+        .iter()
+        .filter_map(|key| stored(key, values))
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+    if spec.kind == Kind::Mine {
+        for (key, value) in crate::mining::extra_pairs(values) {
+            if !owned.iter().any(|(have, _)| have == &key) {
+                owned.push((key, value));
+            }
+        }
+    }
+    let pairs: Vec<(&str, String)> = owned.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
     let mut next = write_section(&existing, &format!("{account}{}", spec.suffix), &pairs);
+    if spec.kind == Kind::Mine {
+        let anti = crate::mining::antiban_pairs(values);
+        let anti_pairs: Vec<(&str, String)> = anti.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
+        next = write_section(&next, &format!("{account}{}", crate::mining::ANTIBAN_SUFFIX), &anti_pairs);
+    }
     if spec.kind == Kind::Salvage {
         let boat_pairs: Vec<(&str, String)> = crate::salvage::BOAT_KEYS.iter().filter_map(|key| stored(key, values)).collect();
         next = write_section(&next, &format!("{account} Boat Setup"), &boat_pairs);
@@ -119,11 +142,7 @@ pub fn validate(script: &str, values: &HashMap<String, String>) -> Result<(), St
                 return Err("Choose a location.".into());
             }
         }
-        Kind::Mine => {
-            if text(values, "Ore").is_empty() {
-                return Err("Choose an ore.".into());
-            }
-        }
+        Kind::Mine => crate::mining::validate(values)?,
         Kind::Bank => {
             let mode = text(values, "Mode");
             match mode.as_str() {
@@ -152,7 +171,7 @@ pub fn show(ui: &mut Ui, script: &str, values: &mut HashMap<String, String>) {
     ui.add_space(8.0);
     match spec.kind {
         Kind::Fish => fish_page(ui, values),
-        Kind::Mine => mine_page(ui, values),
+        Kind::Mine => crate::mining::show(ui, values),
         Kind::Wood => wood_page(ui, values),
         Kind::Cook => cook_page(ui, values),
         Kind::Anvil => anvil_page(ui, values),
@@ -445,43 +464,6 @@ fn fish_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
     values.insert("Mode".into(), mode);
     if fish_side(spot.name) {
         side_runs(ui, values, "EnableBirdhouseRuns", spot.returns);
-    }
-}
-
-fn mine_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
-    let mut ore = text(values, "Ore");
-    if ore.is_empty() {
-        ore = "Iron".into();
-    }
-    choose(ui, "mine-ore", "Ore", &mut ore, skillcatalog::ORES);
-    values.insert("Ore".into(), ore.clone());
-    let mut sites = vec!["Auto-detect (stand at the rocks)"];
-    if let Some((_, names)) = skillcatalog::MINE_SITES.iter().find(|(name, _)| *name == ore) {
-        sites.extend(names.iter().copied());
-    }
-    let mut location = text(values, "Location");
-    if location.is_empty() {
-        location = "Auto-detect (stand at the rocks)".into();
-    }
-    choose(ui, "mine-location", "Location", &mut location, &sites);
-    values.insert("Location".into(), location.clone());
-    let mut mode = text(values, "Mode");
-    choose_tip(
-        ui,
-        "mine-mode",
-        "Mode",
-        "Powermine drops ore as it is mined. Bank keeps the ore and banks when the inventory is full.",
-        &mut mode,
-        &["Powermine", "Bank"],
-    );
-    values.insert("Mode".into(), mode);
-    let returns = skillcatalog::MINES
-        .iter()
-        .find(|(name, _)| *name == location)
-        .map(|(_, methods)| *methods)
-        .unwrap_or(&[]);
-    if !returns.is_empty() {
-        side_runs(ui, values, "EnableBirdhouseRuns", returns);
     }
 }
 
@@ -1279,7 +1261,9 @@ const fn account_file(
 }
 
 const FISH_KEYS: &[&str] = &["Location", "Method", "Mode", "EnableFarmRuns", "EnableBirdhouseRuns", "BankReturnMethod"];
-const MINE_KEYS: &[&str] = &["Ore", "Location", "Mode", "EnableFarmRuns", "EnableBirdhouseRuns", "BankReturnMethod"];
+const MINE_KEYS: &[&str] = &[
+    "Ore", "Location", "Mode", "DepositAll", "HopOnDepleted", "GemSpin", "EnableFarmRuns", "EnableBirdhouseRuns", "BankReturnMethod",
+];
 const WOOD_KEYS: &[&str] = &[
     "Location", "Tree", "Mode", "FletchItem", "EnableFarmRuns", "EnableBirdhouseRuns", "BankReturnMethod", "StayNearPlayers",
     "PreferForestryWorlds", "ForestryRisingRoots", "ForestryBeehive", "ForestryRitual", "ForestryLeprechaun", "ForestryPoachers",

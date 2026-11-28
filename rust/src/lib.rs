@@ -13,6 +13,8 @@ pub mod install;
 pub mod launcher;
 pub mod locks;
 pub mod log;
+pub mod mining;
+pub mod overlay;
 pub mod paths;
 pub mod profile;
 pub mod repair;

@@ -39,7 +39,6 @@ pub const STEPS: &[&str] = &[
     "Installed scripts are not put back. Install them again from the list.",
     "Uninstalls RuneLite, installs it again, and selects the BASH profile.",
     "Sets Windows display scaling to 100% when it is not already, and restarts Explorer.",
-    "Adds Windows Defender exclusions for the Simba install folders.",
     "Installs the Visual C++ 2015-2022 runtime if it is missing.",
     "Sets .simba files to open with Simba64.exe.",
 ];
@@ -245,9 +244,6 @@ fn execute(setup: Option<PathBuf>, mut report: impl FnMut(&str, f32)) -> Result<
         note("Setting display scaling to 100% and restarting Explorer.", 0.14);
         set_scaling_100()?;
     }
-
-    note("Adding Windows Defender exclusions.", 0.16);
-    add_defender_exclusions(&paths);
 
     note("Flushing the DNS cache.", 0.18);
     let _ = hidden("ipconfig").arg("/flushdns").status();
@@ -518,18 +514,6 @@ $result = [IntPtr]::Zero
 [void]$notify::SendMessageTimeout([IntPtr]0xFFFF, 0x001A, [IntPtr]::Zero, 'ImmersiveColorSet', 0x0002, 5000, [ref]$result)
 [void]$notify::SendMessageTimeout([IntPtr]0xFFFF, 0x007E, [IntPtr]::Zero, $null, 0x0002, 5000, [ref]$result)
 "#
-}
-
-fn add_defender_exclusions(paths: &RepairPaths) {
-    for dir in [&paths.simba.root, &paths.force_update, &paths.backups] {
-        let _ = hidden("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Add-MpPreference -ExclusionPath '{}'", dir.display()),
-            ])
-            .status();
-    }
 }
 
 fn preserve_dev_libraries(_paths: &RepairPaths) -> Result<Vec<Preserved>, String> {

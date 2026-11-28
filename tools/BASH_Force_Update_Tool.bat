@@ -47,8 +47,6 @@ call :KillProcesses
 :: ==================== CHECK DISPLAY SCALING =====================
 call :CheckAndSetDisplayScaling
 
-call :AddDefenderExclusions
-
 call :Log "[INFO] Flushing DNS resolver cache..."
 ipconfig /flushdns >> "%logFile%" 2>&1
 if %errorlevel% neq 0 (
@@ -287,18 +285,6 @@ start explorer.exe
 timeout /t 4 /nobreak >nul
 call :Log "[SUCCESS] Display scaling updated to 100%%"
 exit /b 0
-
-:AddDefenderExclusions
-call :Log "[INFO] Adding Defender exclusions..."
-set "failFlag=0"
-powershell -Command "Add-MpPreference -ExclusionPath '%simbaPath%'" >> "%logFile%" 2>&1
-if %errorlevel% neq 0 set "failFlag=1"
-powershell -Command "Add-MpPreference -ExclusionPath '%tempBackupPath%'" >> "%logFile%" 2>&1
-if %errorlevel% neq 0 set "failFlag=1"
-powershell -Command "Add-MpPreference -ExclusionPath '%forceUpdatePath%'" >> "%logFile%" 2>&1
-if %errorlevel% neq 0 set "failFlag=1"
-if %failFlag%==0 call :Log "[SUCCESS] Defender exclusions added successfully"
-exit /b
 
 :BackupData
 call :Log "[INFO] Backing up existing data..."

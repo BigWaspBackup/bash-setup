@@ -1181,12 +1181,18 @@ fn antiban_page(
             antiban.randomise();
             if let Some(values) = activity.as_deref_mut() {
                 roll_activity(chances, values, account, true);
+                if script.is_some_and(|name| name.eq_ignore_ascii_case("AIO Mining")) {
+                    crate::mining::roll(values, account, true);
+                }
             }
         }
         if ui.button("BioHash/Default").on_hover_text("Uses this account name, so the numbers stay the same every time.").clicked() {
             antiban.apply_biohash(account);
             if let Some(values) = activity.as_deref_mut() {
                 roll_activity(chances, values, account, false);
+                if script.is_some_and(|name| name.eq_ignore_ascii_case("AIO Mining")) {
+                    crate::mining::roll(values, account, false);
+                }
             }
             *refreshed = true;
         }
@@ -1197,6 +1203,12 @@ fn antiban_page(
         ui.label(RichText::new(aichat.status_line()).weak());
     });
     ui.add_space(8.0);
+    if script.is_some_and(|name| name.eq_ignore_ascii_case("AIO Mining")) {
+        if let Some(values) = activity.as_deref_mut() {
+            crate::mining::show_activity(ui, values);
+            ui.add_space(10.0);
+        }
+    }
     tip_check(
         ui,
         &mut antiban.breaks_enabled,
