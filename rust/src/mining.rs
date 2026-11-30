@@ -162,6 +162,9 @@ pub fn validate(values: &HashMap<String, String>) -> Result<(), String> {
     if site.rocks_for(&ore).is_empty() {
         return Err(format!("{location} does not have {ore}."));
     }
+    if text(values, &rock_key(&location, &ore)).trim().eq_ignore_ascii_case("none") {
+        return Err("Choose at least one rock.".into());
+    }
     let farm = flag(values, "EnableFarmRuns");
     let bird = flag(values, "EnableBirdhouseRuns");
     if (farm || bird) && !site.supports_side_runs() {
@@ -253,6 +256,7 @@ pub fn show(ui: &mut Ui, values: &mut HashMap<String, String>) {
         }
     });
     let mut rocks_open = ui.ctx().data(|data| data.get_temp(choose_rocks_id()).unwrap_or(false));
+    let mut close_rocks = false;
     if rocks_open {
         egui::Window::new("Choose Rocks")
             .id(egui::Id::new("mine-choose-rocks"))
@@ -262,10 +266,27 @@ pub fn show(ui: &mut Ui, values: &mut HashMap<String, String>) {
             .resizable(true)
             .default_size([720.0, 640.0])
             .show(ui.ctx(), |ui| {
-                ui.label(RichText::new(format!("{ore} at {}", site.name)).strong());
-                ui.add_space(6.0);
-                rock_picker(ui, values, site, &ore);
+                egui::TopBottomPanel::bottom("mine-rocks-save")
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)))
+                    .show_inside(ui, |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_sized([150.0, 32.0], egui::Button::new("Save and Close")).clicked() {
+                                close_rocks = true;
+                            }
+                        });
+                    });
+                egui::ScrollArea::vertical()
+                    .id_salt("choose-rocks-body")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(format!("{ore} at {}", site.name)).strong());
+                        ui.add_space(6.0);
+                        rock_picker(ui, values, site, &ore);
+                    });
             });
+    }
+    if close_rocks {
+        rocks_open = false;
     }
     ui.ctx().data_mut(|data| data.insert_temp(choose_rocks_id(), rocks_open));
     ui.add_space(8.0);
@@ -656,22 +677,26 @@ fn rock_picker(ui: &mut Ui, values: &mut HashMap<String, String>, site: &Site, o
         return;
     }
     let key = rock_key(&site.name, ore);
-    let saved = parse_pick(&text(values, &key));
-    let mut selected: Vec<[i32; 2]> = if saved.is_empty() { rocks.to_vec() } else { saved };
-    selected.retain(|tile| rocks.iter().any(|rock| rock == tile));
-    if selected.is_empty() {
-        selected = rocks.to_vec();
-    }
+    let mut selected = selection_from_saved(&text(values, &key), rocks);
     ui.add_space(8.0);
     ui.label(RichText::new(format!("Rocks  {} of {}", selected.len(), rocks.len())).strong());
     ui.label(RichText::new("Green rocks are mined. Click a rock on the map to leave it out.").weak().size(12.0));
-    if ui.button("Select all").clicked() {
-        put(values, &key, "");
-        if site.name == "Shilo Underground Gem Mine" && ore.eq_ignore_ascii_case("Gems") {
-            put(values, "GemPick", "");
+    ui.horizontal(|ui| {
+        if ui.button("Select all").clicked() {
+            put(values, &key, "");
+            if site.name == "Shilo Underground Gem Mine" && ore.eq_ignore_ascii_case("Gems") {
+                put(values, "GemPick", "");
+            }
+            selected = rocks.to_vec();
         }
-        selected = rocks.to_vec();
-    }
+        if ui.button("Select none").clicked() {
+            put(values, &key, "none");
+            if site.name == "Shilo Underground Gem Mine" && ore.eq_ignore_ascii_case("Gems") {
+                put(values, "GemPick", "none");
+            }
+            selected.clear();
+        }
+    });
     let on_key = station_on_key(&site.name, ore);
     let mut stationary = flag(values, &on_key);
     ui.horizontal(|ui| {
@@ -703,14 +728,12 @@ fn rock_picker(ui: &mut Ui, values: &mut HashMap<String, String>, site: &Site, o
                 stood_on_rock = true;
             } else if is_rock {
                 let on = selected.iter().any(|item| *item == tile);
-                if !(on && selected.len() == 1) {
-                    if on {
-                        selected.retain(|item| *item != tile);
-                    } else {
-                        selected.push(tile);
-                    }
-                    changed = true;
+                if on {
+                    selected.retain(|item| *item != tile);
+                } else {
+                    selected.push(tile);
                 }
+                changed = true;
             }
         }
     } else {
@@ -741,7 +764,7 @@ fn rock_buttons(ui: &mut Ui, rocks: &[[i32; 2]], selected: &mut Vec<[i32; 2]>, c
             if on {
                 button = button.fill(Color32::from_rgb(46, 140, 70));
             }
-            if ui.add(button).clicked() && !(on && selected.len() == 1) {
+            if ui.add(button).clicked() {
                 if on {
                     selected.retain(|item| item != tile);
                 } else {
@@ -754,20 +777,33 @@ fn rock_buttons(ui: &mut Ui, rocks: &[[i32; 2]], selected: &mut Vec<[i32; 2]>, c
 }
 
 fn store_rocks(values: &mut HashMap<String, String>, site: &str, ore: &str, rocks: &[[i32; 2]], selected: &[[i32; 2]]) {
-    let stored = if selected.len() == rocks.len() { String::new() } else { format_pick(selected) };
+    let stored = if selected.is_empty() {
+        "none".to_string()
+    } else if selected.len() == rocks.len() {
+        String::new()
+    } else {
+        format_pick(selected)
+    };
     put(values, &rock_key(site, ore), &stored);
     if site == "Shilo Underground Gem Mine" && ore.eq_ignore_ascii_case("Gems") {
         put(values, "GemPick", &stored);
     }
 }
 
-fn chosen_rocks(site: &Site, ore: &str, values: &HashMap<String, String>) -> Vec<[i32; 2]> {
-    let rocks = site.rocks_for(ore);
-    let saved = parse_pick(&text(values, &rock_key(&site.name, ore)));
+fn selection_from_saved(raw: &str, rocks: &[[i32; 2]]) -> Vec<[i32; 2]> {
+    if raw.trim().eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let saved = parse_pick(raw);
     if saved.is_empty() {
         return rocks.to_vec();
     }
-    saved.into_iter().filter(|tile| rocks.iter().any(|rock| rock == tile)).collect()
+    let kept: Vec<[i32; 2]> = saved.into_iter().filter(|tile| rocks.iter().any(|rock| rock == tile)).collect();
+    if kept.is_empty() { rocks.to_vec() } else { kept }
+}
+
+fn chosen_rocks(site: &Site, ore: &str, values: &HashMap<String, String>) -> Vec<[i32; 2]> {
+    selection_from_saved(&text(values, &rock_key(&site.name, ore)), site.rocks_for(ore))
 }
 
 fn beside(stand: [i32; 2], rocks: &[[i32; 2]]) -> bool {

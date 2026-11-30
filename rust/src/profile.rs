@@ -40,6 +40,7 @@ pub fn profiles_dir() -> Option<PathBuf> {
 }
 
 /// `(name, id)` matching `TWaspUpdater.InstallRLProfile`.
+/// The name is the first 10 hex characters of the install id, so it stays random.
 pub fn profile_identity(install_id: &str) -> (String, i32) {
     let mut hex: String = install_id.chars().filter(|c| *c != '-').flat_map(|c| c.to_lowercase()).collect();
     while hex.len() < 12 {
@@ -70,22 +71,78 @@ pub fn is_installed(install_id: &str) -> bool {
     let Some(dir) = profiles_dir() else {
         return false;
     };
-    let (name, id) = profile_identity(install_id);
-    dir.join(format!("{name}-{id}.properties")).is_file()
+    let (name, computed) = profile_identity(install_id);
+    if dir.join(format!("{name}-{computed}.properties")).is_file() {
+        return true;
+    }
+    let path = dir.join("profiles.json");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let Some(listed) = find_named(&value, &name) else {
+        return false;
+    };
+    dir.join(format!("{}-{}.properties", listed.name, listed.id)).is_file()
 }
 
 pub fn install(install_id: &str) -> Result<ProfileInstall, String> {
     let dir = profiles_dir().ok_or("Could not find the user profile folder.")?;
     fs::create_dir_all(&dir).map_err(|e| format!("Could not create the RuneLite profiles folder: {e}"))?;
-    let (name, id) = profile_identity(install_id);
+    let (computed_name, computed_id) = profile_identity(install_id);
+    let json_path = dir.join("profiles.json");
+    let existing = fs::read_to_string(&json_path).unwrap_or_else(|_| "{\"profiles\":[]}".to_string());
+    let value: Value = serde_json::from_str(&existing).unwrap_or_else(|_| json!({"profiles": []}));
+    let listed = find_named(&value, &computed_name);
+    let name = listed
+        .as_ref()
+        .map(|profile| profile.name.clone())
+        .unwrap_or(computed_name);
+    let id = listed.as_ref().map(|profile| profile.id).unwrap_or(i64::from(computed_id));
     let file = dir.join(format!("{name}-{id}.properties"));
     let updated = file.is_file();
     fs::write(&file, PROFILE_TEMPLATE).map_err(|e| format!("Could not write the RuneLite profile: {e}"))?;
-    register(&dir.join("profiles.json"), &name, id)?;
+    register(&json_path, &name, id)?;
     Ok(ProfileInstall { name, updated })
 }
 
-fn register(path: &std::path::Path, name: &str, id: i32) -> Result<(), String> {
+struct ListedProfile {
+    name: String,
+    id: i64,
+}
+
+fn json_i64(value: &Value) -> Option<i64> {
+    if let Some(number) = value.as_i64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_u64() {
+        return i64::try_from(number).ok();
+    }
+    let number = value.as_f64()?;
+    if number.fract() == 0.0 {
+        Some(number as i64)
+    } else {
+        None
+    }
+}
+
+fn find_named(value: &Value, name: &str) -> Option<ListedProfile> {
+    let list = value.get("profiles")?.as_array()?;
+    list.iter().find_map(|entry| {
+        let stored = entry.get("name")?.as_str()?;
+        if !stored.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        Some(ListedProfile {
+            name: stored.to_string(),
+            id: json_i64(entry.get("id")?)?,
+        })
+    })
+}
+
+fn register(path: &std::path::Path, name: &str, id: i64) -> Result<(), String> {
     let existing = fs::read_to_string(path).unwrap_or_else(|_| "{\"profiles\":[]}".to_string());
     let mut value: Value = serde_json::from_str(&existing).map_err(|_| {
         "profiles.json could not be read, so it was left unchanged.".to_string()
@@ -93,7 +150,12 @@ fn register(path: &std::path::Path, name: &str, id: i32) -> Result<(), String> {
     let Some(list) = value.get_mut("profiles").and_then(|entry| entry.as_array_mut()) else {
         return Err("profiles.json has no profiles list, so it was left unchanged.".into());
     };
-    if list.iter().any(|entry| entry.get("name").and_then(|n| n.as_str()) == Some(name)) {
+    if list.iter().any(|entry| {
+        entry
+            .get("name")
+            .and_then(|item| item.as_str())
+            .is_some_and(|item| item.eq_ignore_ascii_case(name))
+    }) {
         return Ok(());
     }
     list.push(json!({
@@ -140,7 +202,10 @@ fn mark_active(value: &mut Value, name: &str, id: i32) -> Result<(), String> {
             let Some(obj) = entry.as_object_mut() else {
                 continue;
             };
-            let is_ours = obj.get("name").and_then(|item| item.as_str()) == Some(name);
+            let is_ours = obj
+                .get("name")
+                .and_then(|item| item.as_str())
+                .is_some_and(|item| item.eq_ignore_ascii_case(name));
             obj.insert("active".to_string(), json!(is_ours));
             if is_ours {
                 found = true;
@@ -348,7 +413,10 @@ mod tests {
     #[test]
     fn name_is_ten_hex_chars() {
         let (name, id) = profile_identity("A1B2C3D4-E5F6-7890-ABCD-EF1234567890");
+        let (again_name, again_id) = profile_identity("A1B2C3D4-E5F6-7890-ABCD-EF1234567890");
         assert_eq!(name, "a1b2c3d4e5");
+        assert_eq!(again_name, name);
+        assert_eq!(again_id, id);
         assert!(id > 0);
     }
 
