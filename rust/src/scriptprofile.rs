@@ -68,6 +68,8 @@ struct Antiban {
     sleep_hour: String,
     sleep_length: String,
     sleep_random: String,
+    /// Minutes of runtime before the script logs out and stops. 0 means no limit.
+    stop_after: String,
     tasks: Vec<TaskSlot>,
     hop_enabled: bool,
     hop_interval: String,
@@ -1203,6 +1205,17 @@ fn antiban_page(
         ui.label(RichText::new(aichat.status_line()).weak());
     });
     ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Stop after").strong());
+        crate::ui::help_tip(
+            ui,
+            "Logs out and stops the script after this many minutes of runtime, including breaks and sleep. 0 means no limit.",
+        );
+        number_box(ui, &mut antiban.stop_after, true);
+        ui.label("minutes");
+        ui.label(RichText::new("0 = no limit").weak());
+    });
+    ui.add_space(8.0);
     if script.is_some_and(|name| name.eq_ignore_ascii_case("AIO Mining")) {
         if let Some(values) = activity.as_deref_mut() {
             crate::mining::show_activity(ui, values);
@@ -1751,6 +1764,7 @@ impl Default for Antiban {
             sleep_hour: "23:00:00".into(),
             sleep_length: "8".into(),
             sleep_random: "10".into(),
+            stop_after: "0".into(),
             tasks: (0..8)
                 .map(|i| TaskSlot {
                     enabled: true,
@@ -1799,6 +1813,7 @@ impl Antiban {
         antiban.sleep_hour = agility::ini_get(&body, "SleepHour").unwrap_or(antiban.sleep_hour);
         antiban.sleep_length = agility::ini_get(&body, "SleepLength").unwrap_or(antiban.sleep_length);
         antiban.sleep_random = agility::ini_get(&body, "SleepRandom").unwrap_or(antiban.sleep_random);
+        antiban.stop_after = agility::ini_get(&body, "StopAfter").unwrap_or_else(|| "0".into());
         for (i, slot) in antiban.tasks.iter_mut().enumerate() {
             slot.enabled = agility::ini_bool(&body, &format!("Task{i}Enabled"), true);
             slot.interval = agility::ini_get(&body, &format!("Task{i}Interval")).unwrap_or(slot.interval.clone());
@@ -1883,6 +1898,7 @@ impl Antiban {
             ("SleepHour".into(), self.sleep_hour.trim().to_string()),
             ("SleepLength".into(), decimal_or(&self.sleep_length, 8.0)),
             ("SleepRandom".into(), clamp_number(&self.sleep_random, 0, 100, 10)),
+            ("StopAfter".into(), clamp_number(&self.stop_after, 0, 10000, 0)),
             ("TasksEnabled".into(), "true".into()),
             ("EnableWorldHopping".into(), bool_text(self.hop_enabled)),
             ("WorldHopInterval".into(), clamp_number(&self.hop_interval, 1, 10000, 45)),
