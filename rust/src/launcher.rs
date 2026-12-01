@@ -2028,6 +2028,7 @@ impl Launcher {
                         ui.add(Image::new(icon).fit_to_exact_size(egui::vec2(28.0, 28.0)));
                     }
                     ui.label(RichText::new(&script.name).strong().size(20.0));
+                    subscription_label(ui, script, 16.0, true);
                     if script.for_sale() {
                         sale_badge(ui, script.discount_pct);
                     }
@@ -3630,6 +3631,32 @@ fn runs_icons(ui: &mut egui::Ui, script: &ScriptEntry, icons: &HashMap<String, e
     }
 }
 
+fn subscription_label(ui: &mut egui::Ui, script: &ScriptEntry, size: f32, long: bool) {
+    let Some(left) = script.subscription_left(catalog::today_local()) else {
+        return;
+    };
+    paint_subscription(ui, script, left, size, long);
+}
+
+fn paint_subscription(ui: &mut egui::Ui, script: &ScriptEntry, left: catalog::SubscriptionLeft, size: f32, long: bool) {
+    let text = if long { left.long_label() } else { left.short_label() };
+    let response = ui.label(RichText::new(text).size(size).color(subscription_color(left, ui.visuals().dark_mode)));
+    if let Some(tip) = script.expiry_hover() {
+        response.on_hover_text(tip);
+    }
+}
+
+fn subscription_color(left: catalog::SubscriptionLeft, dark: bool) -> Color32 {
+    match left {
+        catalog::SubscriptionLeft::Expired => Color32::from_rgb(230, 120, 90),
+        catalog::SubscriptionLeft::EndsToday | catalog::SubscriptionLeft::OneDay => Color32::from_rgb(230, 176, 72),
+        catalog::SubscriptionLeft::Days(days) if days <= 7 => Color32::from_rgb(230, 176, 72),
+        catalog::SubscriptionLeft::Lifetime => Color32::from_rgb(126, 196, 132),
+        _ if dark => Color32::from_rgb(168, 176, 168),
+        _ => Color32::from_rgb(70, 96, 78),
+    }
+}
+
 fn kind_badge(ui: &mut egui::Ui, kind: &str) {
     let (label, color) = kind_style(kind);
     Frame::new()
@@ -3710,7 +3737,17 @@ fn script_row(
                 .into_iter()
                 .filter(|feature| script.features.iter().any(|saved| saved == feature))
                 .count();
-            let reserve = if script.for_sale() { 52.0 } else { 0.0 } + run_count as f32 * 22.0;
+            let sub = script.subscription_left(catalog::today_local()).filter(|left| !left.is_lifetime());
+            let sub_width = sub
+                .map(|left| {
+                    ui.painter()
+                        .layout_no_wrap(left.short_label(), egui::FontId::proportional(13.0), Color32::WHITE)
+                        .rect
+                        .width()
+                        + 8.0
+                })
+                .unwrap_or(0.0);
+            let reserve = if script.for_sale() { 52.0 } else { 0.0 } + run_count as f32 * 22.0 + sub_width;
             let max_name = (ui.available_width() - reserve).max(24.0);
             let galley = egui::WidgetText::from(RichText::new(&script.name).strong().size(15.0)).into_galley(
                 ui,
@@ -3719,6 +3756,9 @@ fn script_row(
                 egui::TextStyle::Body,
             );
             ui.add(Label::new(galley));
+            if let Some(left) = sub {
+                paint_subscription(ui, script, left, 13.0, false);
+            }
             if script.for_sale() {
                 sale_badge(ui, script.discount_pct);
             }

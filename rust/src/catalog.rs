@@ -3,6 +3,7 @@
 //! installed there show up here.
 
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -34,6 +35,10 @@ pub struct RemoteScript {
     pub activities: Vec<String>,
     /// Extra behaviour bundled into the script, such as `farm_runs` and `birdhouses`.
     pub features: Vec<String>,
+    /// ISO end of this script's subscription. Empty when the grant has no date.
+    pub expires_at: String,
+    /// This license includes the script with no end date.
+    pub lifetime: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +58,10 @@ pub struct ScriptEntry {
     pub activities: Vec<String>,
     /// Extra behaviour bundled into the script, such as `farm_runs` and `birdhouses`.
     pub features: Vec<String>,
+    /// ISO end of this script's subscription. Empty when the grant has no date.
+    pub expires_at: String,
+    /// This license includes the script with no end date.
+    pub lifetime: bool,
     pub local_path: Option<PathBuf>,
     pub local_revision: Option<i64>,
 }
@@ -102,6 +111,155 @@ impl ScriptEntry {
             "installed"
         }
     }
+
+    /// Days left on a Premium, Full, or Testing sub. Lifetime when the grant has no end date.
+    pub fn subscription_left(&self, today: (i32, u32, u32)) -> Option<SubscriptionLeft> {
+        if !self.entitled || !matches!(self.kind.as_str(), "premium" | "full" | "testing") {
+            return None;
+        }
+        let iso = self.expires_at.trim();
+        if iso.is_empty() {
+            return self.lifetime.then_some(SubscriptionLeft::Lifetime);
+        }
+        match calendar_days_until(iso, today) {
+            Some(days) if days < 0 => Some(SubscriptionLeft::Expired),
+            Some(0) => Some(SubscriptionLeft::EndsToday),
+            Some(1) => Some(SubscriptionLeft::OneDay),
+            Some(days) => Some(SubscriptionLeft::Days(days)),
+            None => None,
+        }
+    }
+
+    /// Hover text for the subscription label, such as "Expires 02-12-2026".
+    pub fn expiry_hover(&self) -> Option<String> {
+        let iso = self.expires_at.trim();
+        if iso.len() >= 10 && iso.as_bytes().get(4) == Some(&b'-') && iso.as_bytes().get(7) == Some(&b'-') {
+            return Some(format!("Expires {}-{}-{}", &iso[8..10], &iso[5..7], &iso[0..4]));
+        }
+        self.lifetime.then(|| "No end date".to_string())
+    }
+}
+
+/// How long a script subscription still has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionLeft {
+    Lifetime,
+    Expired,
+    EndsToday,
+    OneDay,
+    Days(i64),
+}
+
+impl SubscriptionLeft {
+    pub fn is_lifetime(self) -> bool {
+        matches!(self, Self::Lifetime)
+    }
+
+    /// Short form used on the script list, matching the old launcher caption.
+    pub fn short_label(self) -> String {
+        match self {
+            Self::Lifetime => "lifetime".into(),
+            Self::Expired => "expired".into(),
+            Self::EndsToday => "ends today".into(),
+            Self::OneDay => "1d left".into(),
+            Self::Days(days) => format!("{days}d left"),
+        }
+    }
+
+    /// Longer form used beside the selected script name.
+    pub fn long_label(self) -> String {
+        match self {
+            Self::Lifetime => "lifetime".into(),
+            Self::Expired => "expired".into(),
+            Self::EndsToday => "ends today".into(),
+            Self::OneDay => "1 day left".into(),
+            Self::Days(days) => format!("{days} days left"),
+        }
+    }
+}
+
+/// Local calendar date as year, month, day.
+pub fn today_local() -> (i32, u32, u32) {
+    let mut now = LocalSystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe { GetLocalTime(&mut now) };
+    (now.year as i32, now.month as u32, now.day as u32)
+}
+
+#[repr(C)]
+struct LocalSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(time: *mut LocalSystemTime);
+}
+
+/// Whole calendar days from `today` until the ISO date. Negative when that date is in the past.
+fn calendar_days_until(iso: &str, today: (i32, u32, u32)) -> Option<i64> {
+    let (year, month, day) = parse_ymd(iso)?;
+    Some(days_from_civil(year, month, day) - days_from_civil(today.0, today.1, today.2))
+}
+
+fn parse_ymd(iso: &str) -> Option<(i32, u32, u32)> {
+    let iso = iso.trim();
+    if iso.len() < 10 {
+        return None;
+    }
+    let bytes = iso.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = iso[0..4].parse().ok()?;
+    let month: u32 = iso[5..7].parse().ok()?;
+    let day: u32 = iso[8..10].parse().ok()?;
+    if !(2000..3000).contains(&year) || !valid_ymd(year, month, day) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+fn valid_ymd(year: i32, month: u32, day: u32) -> bool {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max).contains(&day)
+}
+
+/// Days since 1970-01-01. Howard Hinnant's `days_from_civil`.
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let mut y = year as i64;
+    let m = month as i64;
+    let d = day as i64;
+    if m <= 2 {
+        y -= 1;
+    }
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as u64;
+    era * 146097 + doe as i64 - 719468
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +460,8 @@ pub fn with_local(paths: &SimbaPaths, remote: &[RemoteScript]) -> Vec<ScriptEntr
                 list_price_usd: script.list_price_usd,
                 activities: script.activities.clone(),
                 features: script.features.clone(),
+                expires_at: script.expires_at.clone(),
+                lifetime: script.lifetime,
                 local_path,
                 local_revision,
             }
@@ -337,6 +497,8 @@ pub fn with_local(paths: &SimbaPaths, remote: &[RemoteScript]) -> Vec<ScriptEntr
                 list_price_usd: None,
                 activities: Vec::new(),
                 features: Vec::new(),
+                expires_at: String::new(),
+                lifetime: false,
                 local_revision: read_revision(&path),
                 local_path: Some(path),
             });
@@ -513,6 +675,8 @@ fn parse_scripts(body: &Value, entitled: bool) -> Result<Vec<RemoteScript>, Stri
             list_price_usd,
             activities: parse_activities(item),
             features: parse_features(item),
+            expires_at: String::new(),
+            lifetime: false,
         });
     }
     Ok(out)
@@ -523,19 +687,38 @@ fn apply_entitlements(scripts: &mut [RemoteScript], me: &Value) -> String {
         let err = me.get("error").and_then(|v| v.as_str()).unwrap_or("invalid");
         return format!("License was not accepted ({err}).");
     }
-    let entitled_ids: Vec<String> = me
-        .get("scripts")
-        .and_then(|v| v.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let script_expires = me.get("script_expires").and_then(|v| v.as_object());
+    let shared = expiry_from_value(me.get("expires_at"));
+    let mut grants: HashMap<String, GrantExpiry> = HashMap::new();
+    if let Some(items) = me.get("scripts").and_then(|v| v.as_array()) {
+        for item in items {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim).filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let expiry = if item.get("expires_at").is_some() {
+                expiry_from_value(item.get("expires_at"))
+            } else if let Some(value) = script_expires.and_then(|map| map.get(id)) {
+                expiry_from_value(Some(value))
+            } else {
+                shared.clone()
+            };
+            grants.insert(id.to_string(), expiry);
+        }
+    }
     for script in scripts.iter_mut() {
-        if entitled_ids.iter().any(|id| id == &script.id) {
-            script.entitled = true;
+        let Some(grant) = grants.get(&script.id) else {
+            continue;
+        };
+        script.entitled = true;
+        match grant {
+            GrantExpiry::Dated(iso) => {
+                script.expires_at = iso.clone();
+                script.lifetime = false;
+            }
+            GrantExpiry::Lifetime | GrantExpiry::Missing => {
+                script.expires_at.clear();
+                script.lifetime = true;
+            }
         }
     }
     let expires = me.get("expires_at").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -543,6 +726,29 @@ fn apply_entitlements(scripts: &mut [RemoteScript], me: &Value) -> String {
         "License accepted.".to_string()
     } else {
         format!("License accepted. Expires {}.", &expires[..expires.len().min(10)])
+    }
+}
+
+#[derive(Debug, Clone)]
+enum GrantExpiry {
+    Dated(String),
+    Lifetime,
+    Missing,
+}
+
+fn expiry_from_value(value: Option<&Value>) -> GrantExpiry {
+    match value {
+        None => GrantExpiry::Missing,
+        Some(Value::Null) => GrantExpiry::Lifetime,
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() || text.eq_ignore_ascii_case("null") {
+                GrantExpiry::Lifetime
+            } else {
+                GrantExpiry::Dated(text.to_string())
+            }
+        }
+        _ => GrantExpiry::Missing,
     }
 }
 
@@ -706,5 +912,91 @@ mod tests {
         });
         let scripts = parse_scripts(&body, false).unwrap();
         assert!(scripts[0].entitled);
+    }
+
+    #[test]
+    fn subscription_days_follow_the_calendar() {
+        let today = (2026, 12, 1);
+        let dated = sample("premium", true, "2026-12-13T00:00:00.000Z", false);
+        assert_eq!(dated.subscription_left(today), Some(SubscriptionLeft::Days(12)));
+        assert_eq!(dated.subscription_left(today).unwrap().short_label(), "12d left");
+        assert_eq!(dated.subscription_left(today).unwrap().long_label(), "12 days left");
+
+        let tomorrow = sample("premium", true, "2026-12-02", false);
+        assert_eq!(tomorrow.subscription_left(today), Some(SubscriptionLeft::OneDay));
+        assert_eq!(tomorrow.subscription_left(today).unwrap().short_label(), "1d left");
+        assert_eq!(tomorrow.subscription_left(today).unwrap().long_label(), "1 day left");
+
+        let today_end = sample("full", true, "2026-12-01T23:59:59Z", false);
+        assert_eq!(today_end.subscription_left(today), Some(SubscriptionLeft::EndsToday));
+
+        let past = sample("testing", true, "2026-11-30", false);
+        assert_eq!(past.subscription_left(today), Some(SubscriptionLeft::Expired));
+        assert_eq!(past.subscription_left(today).unwrap().short_label(), "expired");
+
+        let life = sample("premium", true, "", true);
+        assert_eq!(life.subscription_left(today), Some(SubscriptionLeft::Lifetime));
+        assert_eq!(life.expiry_hover().as_deref(), Some("No end date"));
+
+        let free = sample("free", true, "", false);
+        assert_eq!(free.subscription_left(today), None);
+        let locked = sample("premium", false, "2026-12-13", false);
+        assert_eq!(locked.subscription_left(today), None);
+        assert_eq!(dated.expiry_hover().as_deref(), Some("Expires 13-12-2026"));
+        assert_eq!(calendar_days_until("2024-03-01", (2024, 2, 28)), Some(2));
+    }
+
+    #[test]
+    fn entitlements_keep_each_scripts_expiry() {
+        let body = serde_json::json!({
+            "scripts": [
+                {"id": "1", "name": "Dated", "path": "a.simba", "type": "premium"},
+                {"id": "2", "name": "Life", "path": "b.simba", "type": "premium"},
+                {"id": "3", "name": "Locked", "path": "c.simba", "type": "premium"},
+                {"id": "4", "name": "Mapped", "path": "d.simba", "type": "full"}
+            ]
+        });
+        let mut scripts = parse_scripts(&body, false).unwrap();
+        let me = serde_json::json!({
+            "valid": true,
+            "expires_at": "2026-12-01T00:00:00Z",
+            "script_expires": { "4": "2027-01-15T00:00:00Z" },
+            "scripts": [
+                {"id": "1", "expires_at": "2026-12-20T00:00:00.000Z"},
+                {"id": "2", "expires_at": null},
+                {"id": "4"}
+            ]
+        });
+        let status = apply_entitlements(&mut scripts, &me);
+        assert_eq!(status, "License accepted. Expires 2026-12-01.");
+        assert!(scripts[0].entitled);
+        assert_eq!(scripts[0].expires_at, "2026-12-20T00:00:00.000Z");
+        assert!(!scripts[0].lifetime);
+        assert!(scripts[1].entitled && scripts[1].lifetime && scripts[1].expires_at.is_empty());
+        assert!(!scripts[2].entitled);
+        assert!(scripts[3].entitled);
+        assert_eq!(scripts[3].expires_at, "2027-01-15T00:00:00Z");
+    }
+
+    fn sample(kind: &str, entitled: bool, expires_at: &str, lifetime: bool) -> ScriptEntry {
+        ScriptEntry {
+            id: "1".into(),
+            name: "AIO".into(),
+            description: String::new(),
+            file_name: "a.simba".into(),
+            revision: 1,
+            kind: kind.into(),
+            entitled,
+            on_sale: false,
+            discount_pct: 0,
+            price_usd: None,
+            list_price_usd: None,
+            activities: Vec::new(),
+            features: Vec::new(),
+            expires_at: expires_at.into(),
+            lifetime,
+            local_path: None,
+            local_revision: None,
+        }
     }
 }
