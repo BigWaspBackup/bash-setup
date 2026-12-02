@@ -415,6 +415,8 @@ fn side_runs(ui: &mut Ui, values: &mut HashMap<String, String>, bird_key: &str, 
         values.insert("BankReturnMethod".into(), method.clone());
         values.insert("FarmReturnMethod".into(), method.clone());
         values.insert("BirdhouseReturnMethod".into(), method);
+    } else {
+        store_return(values, "(none)");
     }
 }
 
@@ -614,12 +616,6 @@ fn wood_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
     }
     if spot.side && !spot.returns.is_empty() {
         side_runs(ui, values, "EnableBirdhouseRuns", spot.returns);
-        let mut method = text(values, "ReturnMethod");
-        if method.is_empty() {
-            method = text(values, "BankReturnMethod");
-        }
-        method = snap_choice(&method, spot.returns);
-        store_return(values, &method);
     } else {
         set_flag(values, "EnableFarmRuns", false);
         set_flag(values, "EnableBirdhouseRuns", false);
@@ -875,16 +871,10 @@ fn smelt_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
     let returns = smelt_returns(name);
     if !returns.is_empty() {
         side_runs(ui, values, "EnableBirdhouse", returns);
-        let mut method = text(values, "ReturnMethod");
-        if method.is_empty() {
-            method = text(values, "BankReturnMethod");
-        }
-        method = snap_choice(&method, returns);
-        store_return(values, &method);
     } else {
         set_flag(values, "EnableFarmRuns", false);
         set_flag(values, "EnableBirdhouse", false);
-        store_return(values, "");
+        store_return(values, "(none)");
     }
 }
 
@@ -1033,12 +1023,16 @@ fn bank_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
     ui.label(RichText::new(bank_mode_hint(&mode)).weak());
 
     if mode == "6" {
+        values.insert("EnableFarmRuns".into(), "false".into());
+        values.insert("EnableBirdhouse".into(), "false".into());
+        store_return(values, "(none)");
         return;
     }
     let returns = bank_returns(bank_name);
     if returns.is_empty() {
         values.insert("EnableFarmRuns".into(), "false".into());
         values.insert("EnableBirdhouse".into(), "false".into());
+        store_return(values, "(none)");
         return;
     }
     side_runs(ui, values, "EnableBirdhouse", returns);
@@ -1178,6 +1172,7 @@ fn rows_page(ui: &mut Ui, rows: &[Row], values: &mut HashMap<String, String>) {
             || flag(values, "EnableBirdhouseRuns", false)
             || flag(values, "EnableBirdhouse", false);
         if matches!(row.key, "FarmReturnMethod" | "BirdhouseReturnMethod" | "BankReturnMethod") && !farm {
+            values.insert(row.key.to_string(), "(none)".into());
             continue;
         }
         if !row.section.is_empty() && row.section != shown_section {
@@ -1191,6 +1186,7 @@ fn rows_page(ui: &mut Ui, rows: &[Row], values: &mut HashMap<String, String>) {
         match row.kind {
             RowKind::Choice(options) => {
                 if matches!(row.key, "ReturnMethod" | "BankReturnMethod" | "FarmReturnMethod" | "BirdhouseReturnMethod") && !farm {
+                    values.insert(row.key.to_string(), "(none)".into());
                     continue;
                 }
                 let mut current = text(values, row.key);

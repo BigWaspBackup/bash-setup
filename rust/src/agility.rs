@@ -323,21 +323,23 @@ impl Settings {
         settings.lumby_elite = ini_bool(&section, "WyrmLumbyElite", false);
         settings.wilderness_ack = ini_bool(&section, "WildernessWarningShown3", false);
         settings.max_time = "0".into();
-        settings.sync_return_method();
         if !settings.supports_side_runs() {
             settings.farm = false;
             settings.birdhouse = false;
         }
+        settings.sync_return_method();
         settings
     }
 
     pub fn save(&self, path: &Path, account: &str) -> Result<(), String> {
         let eat_at = clamp_percent(&self.eat_at);
+        let runs_on = (self.farm || self.birdhouse) && self.supports_side_runs();
+        let return_method = if runs_on { self.return_method.clone() } else { "(none)".into() };
         let pairs = [
             ("Course", self.course().name.to_string()),
             ("EnableFarmRuns", bool_text(self.farm && self.supports_side_runs())),
             ("EnableBirdhouseRuns", bool_text(self.birdhouse && self.supports_side_runs())),
-            ("BankReturnMethod", self.return_method.clone()),
+            ("BankReturnMethod", return_method),
             ("StopAtMarks", int_text(&self.stop_marks)),
             ("StopAtTermites", int_text(&self.stop_termites)),
             ("StopAtShards", int_text(&self.stop_shards)),
@@ -364,12 +366,12 @@ impl Settings {
 
     fn sync_return_method(&mut self) {
         let methods = self.course().returns;
-        if methods.is_empty() {
+        if methods.is_empty() || !(self.farm || self.birdhouse) {
             self.return_method = "(none)".into();
             return;
         }
         if !methods.iter().any(|method| method.eq_ignore_ascii_case(&self.return_method)) {
-            self.return_method = methods[0].to_string();
+            self.return_method = "(none)".into();
         }
     }
 

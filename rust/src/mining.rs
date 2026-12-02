@@ -311,10 +311,13 @@ pub fn show(ui: &mut Ui, values: &mut HashMap<String, String>) {
             }
             choose(ui, "mine-return", "Bank return method", "How to return to this mine after farm or birdhouse runs.", &mut method, &returns);
             put(values, "BankReturnMethod", &method);
+        } else {
+            put(values, "BankReturnMethod", "(none)");
         }
     } else {
         set_flag(values, "EnableFarmRuns", false);
         set_flag(values, "EnableBirdhouseRuns", false);
+        put(values, "BankReturnMethod", "(none)");
     }
     ui.add_space(8.0);
     ui.label(required_text(&ore, &mode, &text(values, "BankReturnMethod"), flag(values, "EnableFarmRuns"), flag(values, "EnableBirdhouseRuns")));
