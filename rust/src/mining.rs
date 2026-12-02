@@ -162,7 +162,7 @@ pub fn validate(values: &HashMap<String, String>) -> Result<(), String> {
     if site.rocks_for(&ore).is_empty() {
         return Err(format!("{location} does not have {ore}."));
     }
-    if text(values, &rock_key(&location, &ore)).trim().eq_ignore_ascii_case("none") {
+    if !fixed_rocks(&ore) && text(values, &rock_key(&location, &ore)).trim().eq_ignore_ascii_case("none") {
         return Err("Choose at least one rock.".into());
     }
     let farm = flag(values, "EnableFarmRuns");
@@ -176,7 +176,7 @@ pub fn validate(values: &HashMap<String, String>) -> Result<(), String> {
             return Err("Farm / birdhouse runs need a return method for this location.".into());
         }
     }
-    if flag(values, &station_on_key(&location, &ore)) {
+    if !fixed_rocks(&ore) && flag(values, &station_on_key(&location, &ore)) {
         let stand = parse_pick(&text(values, &station_at_key(&location, &ore)));
         let Some(stand) = stand.first().copied() else {
             return Err("Click the tile you want to stand on.".into());
@@ -235,60 +235,68 @@ pub fn show(ui: &mut Ui, values: &mut HashMap<String, String>) {
         });
         set_flag(values, "HopOnDepleted", hop);
     }
-    let chosen = chosen_rocks(site, &ore, values);
-    let total = site.rocks_for(&ore).len();
-    ui.add_space(5.0);
-    ui.horizontal(|ui| {
-        let open_rocks = egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(5, 3))
-            .corner_radius(8.0)
-            .stroke(Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(212, 175, 80, 55)))
-            .show(ui, |ui| ui.button("Choose Rocks").clicked())
-            .inner;
-        if open_rocks {
-            ui.ctx().data_mut(|data| data.insert_temp(choose_rocks_id(), true));
-        }
-        ui.label(format!("{}/{} rocks", chosen.len(), total));
-        if flag(values, &station_on_key(&site.name, &ore)) {
-            if let Some(tile) = parse_pick(&text(values, &station_at_key(&site.name, &ore))).first() {
-                ui.label(format!("Standing {}, {}", tile[0], tile[1]));
+    if fixed_rocks(&ore) {
+        put(values, &rock_key(&site.name, &ore), "");
+        set_flag(values, &station_on_key(&site.name, &ore), false);
+        put(values, &station_at_key(&site.name, &ore), "");
+        ui.add_space(5.0);
+        ui.label("The active rock swaps between all three. The script mines whichever one has the yellow arrow and circle.");
+    } else {
+        let chosen = chosen_rocks(site, &ore, values);
+        let total = site.rocks_for(&ore).len();
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            let open_rocks = egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(5, 3))
+                .corner_radius(8.0)
+                .stroke(Stroke::new(3.0_f32, Color32::from_rgba_unmultiplied(212, 175, 80, 55)))
+                .show(ui, |ui| ui.button("Choose Rocks").clicked())
+                .inner;
+            if open_rocks {
+                ui.ctx().data_mut(|data| data.insert_temp(choose_rocks_id(), true));
             }
-        }
-    });
-    let mut rocks_open = ui.ctx().data(|data| data.get_temp(choose_rocks_id()).unwrap_or(false));
-    let mut close_rocks = false;
-    if rocks_open {
-        egui::Window::new("Choose Rocks")
-            .id(egui::Id::new("mine-choose-rocks"))
-            .open(&mut rocks_open)
-            .collapsible(false)
-            .movable(false)
-            .resizable(true)
-            .default_size([720.0, 640.0])
-            .show(ui.ctx(), |ui| {
-                egui::TopBottomPanel::bottom("mine-rocks-save")
-                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)))
-                    .show_inside(ui, |ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add_sized([150.0, 32.0], egui::Button::new("Save and Close")).clicked() {
-                                close_rocks = true;
-                            }
+            ui.label(format!("{}/{} rocks", chosen.len(), total));
+            if flag(values, &station_on_key(&site.name, &ore)) {
+                if let Some(tile) = parse_pick(&text(values, &station_at_key(&site.name, &ore))).first() {
+                    ui.label(format!("Standing {}, {}", tile[0], tile[1]));
+                }
+            }
+        });
+        let mut rocks_open = ui.ctx().data(|data| data.get_temp(choose_rocks_id()).unwrap_or(false));
+        let mut close_rocks = false;
+        if rocks_open {
+            egui::Window::new("Choose Rocks")
+                .id(egui::Id::new("mine-choose-rocks"))
+                .open(&mut rocks_open)
+                .collapsible(false)
+                .movable(false)
+                .resizable(true)
+                .default_size([720.0, 640.0])
+                .show(ui.ctx(), |ui| {
+                    egui::TopBottomPanel::bottom("mine-rocks-save")
+                        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 8)))
+                        .show_inside(ui, |ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_sized([150.0, 32.0], egui::Button::new("Save and Close")).clicked() {
+                                    close_rocks = true;
+                                }
+                            });
                         });
-                    });
-                egui::ScrollArea::vertical()
-                    .id_salt("choose-rocks-body")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(format!("{ore} at {}", site.name)).strong());
-                        ui.add_space(6.0);
-                        rock_picker(ui, values, site, &ore);
-                    });
-            });
+                    egui::ScrollArea::vertical()
+                        .id_salt("choose-rocks-body")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(format!("{ore} at {}", site.name)).strong());
+                            ui.add_space(6.0);
+                            rock_picker(ui, values, site, &ore);
+                        });
+                });
+        }
+        if close_rocks {
+            rocks_open = false;
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(choose_rocks_id(), rocks_open));
     }
-    if close_rocks {
-        rocks_open = false;
-    }
-    ui.ctx().data_mut(|data| data.insert_temp(choose_rocks_id(), rocks_open));
     ui.add_space(8.0);
     if site.supports_side_runs() {
         let mut farm = flag(values, "EnableFarmRuns");
@@ -328,6 +336,10 @@ pub fn show_activity(ui: &mut Ui, values: &mut HashMap<String, String>) {
     ui.add_space(4.0);
     chance_row(ui, values, "HoverNextEnabled", "HoverNextChance", "20", "Hover next", "Once mining starts, sometimes hover the next rock and click it as soon as the overlay reads NOT mining. In bank mode a visible bank is hovered instead.");
     chance_row(ui, values, "DeviateEnabled", "DeviateChance", "15", "Deviate", "Sometimes mine a nearby rock that you left off the chosen rocks.");
+}
+
+fn fixed_rocks(ore: &str) -> bool {
+    ore.eq_ignore_ascii_case("Daeyalt essence")
 }
 
 fn choose_rocks_id() -> egui::Id {
