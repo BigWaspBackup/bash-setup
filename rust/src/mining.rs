@@ -239,8 +239,6 @@ pub fn show(ui: &mut Ui, values: &mut HashMap<String, String>) {
         put(values, &rock_key(&site.name, &ore), "");
         set_flag(values, &station_on_key(&site.name, &ore), false);
         put(values, &station_at_key(&site.name, &ore), "");
-        ui.add_space(5.0);
-        ui.label("The active rock swaps between all three. The script mines whichever one has the yellow arrow and circle.");
     } else {
         let chosen = chosen_rocks(site, &ore, values);
         let total = site.rocks_for(&ore).len();
