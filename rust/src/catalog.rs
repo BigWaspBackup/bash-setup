@@ -842,22 +842,67 @@ pub fn read_revision(path: &Path) -> Option<i64> {
     digits.parse().ok()
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    /// RtlGenRandom. Fills the buffer with OS random bytes.
+    fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+}
+
+/// The RuneLite profile name is the first 10 hex digits of this id, and the
+/// profile number is a hash of the first 12. Those digits have to come from
+/// random bytes. A clock value only fills the low ~61 bits, so putting the
+/// clock in front made every fresh profile `0000000000`.
 fn new_install_id() -> String {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let mixed = nanos ^ ((std::process::id() as u128) << 64) ^ 0x6a4e_9c1d_33b7_0e55;
+    let mut bytes = [0u8; 16];
+    let filled = unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) != 0 };
+    if !filled || bytes[..6].iter().all(|byte| *byte == 0) {
+        bytes = fallback_install_bytes();
+    }
+    // UUID version 4 sits at byte 6, after the 12 hex digits the profile uses.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
-        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
-        (mixed >> 96) as u32,
-        (mixed >> 80) as u16,
-        (mixed >> 64) as u16 & 0x0fff,
-        ((mixed >> 48) as u16 & 0x3fff) | 0x8000,
-        mixed as u64 & 0x0000_ffff_ffff_ffff
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
     )
+}
+
+fn fallback_install_bytes() -> [u8; 16] {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1);
+    let pid = std::process::id() as u128;
+    let addr = &nanos as *const u128 as u128;
+    let mut mixed = nanos
+        ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ addr.rotate_left(17)
+        ^ 0x6a4e_9c1d_33b7_0e55_a13c_88f2_19de_4b07;
+    mixed ^= mixed >> 47;
+    mixed = mixed.wrapping_mul(0xC2B2_AE3D_27D4_EB4F_1656_67B1_9E37_79B9);
+    mixed ^= mixed >> 64;
+    if mixed >> 64 == 0 {
+        mixed |= mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) << 64;
+    }
+    mixed.to_be_bytes()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_install_id_makes_a_unique_profile_name() {
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let id = new_install_id();
+            let (name, profile_id) = crate::profile::profile_identity(&id);
+            assert_eq!(name.len(), 10);
+            assert!(name.chars().all(|c| c.is_ascii_hexdigit()));
+            assert_ne!(name, "0000000000");
+            assert!(profile_id > 0);
+            names.insert(name);
+        }
+        assert_eq!(names.len(), 8);
+    }
 
     #[test]
     fn parses_catalog_and_skips_the_launcher() {
