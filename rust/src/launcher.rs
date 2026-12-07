@@ -49,6 +49,13 @@ const SIMBA_RUNNING: u32 = 2;
 const CTRL_PAUSE: u8 = 1;
 const CTRL_RESUME: u8 = 2;
 const LIBRARY_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Running cards can be dragged down to this. One card still peeks through.
+const RUNNING_PANE_MIN: f32 = 72.0;
+/// Space kept for the script title, description, and Run row before the list scrolls.
+const SCRIPT_PANE_MIN: f32 = 220.0;
+/// Smallest the script page can be dragged to. The Run row still fits.
+const SCRIPT_PANE_FLOOR: f32 = 156.0;
+const PANE_SPLIT: f32 = 10.0;
 
 enum ExtraAction {
     Open(PathBuf),
@@ -308,6 +315,9 @@ pub struct Launcher {
     profile_editor: Option<scriptprofile::Editor>,
     /// Account key for the setup that just pressed Start.
     agility_account: Option<String>,
+    /// Dragged height of the running-client list. Unset sizes it to the cards
+    /// without covering the script page.
+    running_list_height: Option<f32>,
 }
 
 impl Launcher {
@@ -397,6 +407,7 @@ impl Launcher {
             run_after_update: None,
             profile_editor: None,
             agility_account: None,
+            running_list_height: None,
         }
     }
 
@@ -1473,85 +1484,131 @@ impl Launcher {
         }
     }
 
-    fn running_panel(&self, ui: &mut egui::Ui) {
+    fn running_panel(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Running").strong());
         let alive: Vec<&Running> = self.runs.iter().filter(|run| run.active()).collect();
         if alive.is_empty() {
             ui.label(RichText::new("No scripts running.").weak());
+            ui.add_space(4.0);
+            ui.separator();
             return;
         }
-        for run in alive {
-            let paused = run.paused.load(Ordering::Relaxed);
-            Frame::new()
-                .fill(chrome::panel_fill(ui.visuals()))
-                .corner_radius(6.0)
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(shown_account(self.anonymous, &run.account)).strong().size(16.0));
-                            ui.label(RichText::new(&run.name).size(13.0));
-                            if !run.activity.is_empty() && !run.activity.eq_ignore_ascii_case("running") {
-                                ui.label(RichText::new(&run.activity).size(13.0).color(Color32::from_rgb(232, 196, 96)));
-                            }
-                            let session = run.started.elapsed().as_secs();
-                            let pending = session.saturating_sub(run.booked);
-                            let saved = self.play_seconds.get(run.account.trim()).copied().unwrap_or(0);
-                            ui.label(
-                                RichText::new(format!("Session {}", format_clock(session)))
-                                    .size(12.0)
-                                    .weak(),
-                            );
-                            ui.label(
-                                RichText::new(format!("All time {}", format_clock(saved + pending)))
-                                    .size(12.0)
-                                    .weak(),
-                            );
+
+        // Leave the script page its own space. Extra cards scroll instead of
+        // pushing Run off the bottom of the window.
+        let available = ui.available_height();
+        let floor_max = (available - SCRIPT_PANE_FLOOR - PANE_SPLIT).max(RUNNING_PANE_MIN);
+        let auto_max = (available - SCRIPT_PANE_MIN - PANE_SPLIT).clamp(RUNNING_PANE_MIN, floor_max);
+        let cap = self
+            .running_list_height
+            .unwrap_or(auto_max)
+            .clamp(RUNNING_PANE_MIN, floor_max);
+        let shown = ScrollArea::vertical()
+            .id_salt("running_clients")
+            .max_height(cap)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+            for run in alive {
+                let paused = run.paused.load(Ordering::Relaxed);
+                Frame::new()
+                    .fill(chrome::panel_fill(ui.visuals()))
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(shown_account(self.anonymous, &run.account)).strong().size(16.0));
+                                ui.label(RichText::new(&run.name).size(13.0));
+                                if !run.activity.is_empty() && !run.activity.eq_ignore_ascii_case("running") {
+                                    ui.label(RichText::new(&run.activity).size(13.0).color(Color32::from_rgb(232, 196, 96)));
+                                }
+                                let session = run.started.elapsed().as_secs();
+                                let pending = session.saturating_sub(run.booked);
+                                let saved = self.play_seconds.get(run.account.trim()).copied().unwrap_or(0);
+                                ui.label(
+                                    RichText::new(format!("Session {}", format_clock(session)))
+                                        .size(12.0)
+                                        .weak(),
+                                );
+                                ui.label(
+                                    RichText::new(format!("All time {}", format_clock(saved + pending)))
+                                        .size(12.0)
+                                        .weak(),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let stopping = run.stopping();
+                                if stopping_button(ui, [88.0, 30.0], stopping) {
+                                    run.stop.store(true, Ordering::Relaxed);
+                                }
+                                let pause_label = if paused { "Resume" } else { "Pause" };
+                                if held_button(ui, [88.0, 30.0], pause_label, !stopping) {
+                                    let next = if paused { CTRL_RESUME } else { CTRL_PAUSE };
+                                    run.ctrl.store(next, Ordering::Relaxed);
+                                }
+                                let (state, color) = if stopping {
+                                    ("Stopping", Color32::from_rgb(168, 168, 176))
+                                } else if paused {
+                                    ("Paused", Color32::from_rgb(230, 176, 72))
+                                } else {
+                                    ("Running", Color32::from_rgb(126, 196, 132))
+                                };
+                                ui.label(RichText::new(state).color(color).strong());
+                            });
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let stopping = run.stopping();
-                            if stopping_button(ui, [88.0, 30.0], stopping) {
-                                run.stop.store(true, Ordering::Relaxed);
+                        if run.output_hidden.load(Ordering::Relaxed) {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 28.0],
+                                    Button::new("Show output"),
+                                )
+                                .on_hover_text("Show the output window beside the RuneLite client.")
+                                .clicked()
+                            {
+                                run.output_hidden.store(false, Ordering::Relaxed);
                             }
-                            let pause_label = if paused { "Resume" } else { "Pause" };
-                            if held_button(ui, [88.0, 30.0], pause_label, !stopping) {
-                                let next = if paused { CTRL_RESUME } else { CTRL_PAUSE };
-                                run.ctrl.store(next, Ordering::Relaxed);
+                        }
+                        if self.show_overlay && run.overlay_hidden.load(Ordering::Relaxed) {
+                            if ui
+                                .add_sized([ui.available_width(), 28.0], Button::new("Show overlay"))
+                                .on_hover_text("Show the status panel on the RuneLite client.")
+                                .clicked()
+                            {
+                                run.overlay_hidden.store(false, Ordering::Relaxed);
                             }
-                            let (state, color) = if stopping {
-                                ("Stopping", Color32::from_rgb(168, 168, 176))
-                            } else if paused {
-                                ("Paused", Color32::from_rgb(230, 176, 72))
-                            } else {
-                                ("Running", Color32::from_rgb(126, 196, 132))
-                            };
-                            ui.label(RichText::new(state).color(color).strong());
-                        });
+                        }
                     });
-                    if run.output_hidden.load(Ordering::Relaxed) {
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 28.0],
-                                Button::new("Show output"),
-                            )
-                            .on_hover_text("Show the output window beside the RuneLite client.")
-                            .clicked()
-                        {
-                            run.output_hidden.store(false, Ordering::Relaxed);
-                        }
-                    }
-                    if self.show_overlay && run.overlay_hidden.load(Ordering::Relaxed) {
-                        if ui
-                            .add_sized([ui.available_width(), 28.0], Button::new("Show overlay"))
-                            .on_hover_text("Show the status panel on the RuneLite client.")
-                            .clicked()
-                        {
-                            run.overlay_hidden.store(false, Ordering::Relaxed);
-                        }
-                    }
-                });
-            ui.add_space(4.0);
+                ui.add_space(4.0);
+            }
+            });
+        let shown_h = shown.inner_rect.height();
+        let handle = Self::pane_split(ui);
+        if handle.double_clicked() {
+            self.running_list_height = None;
+        } else if handle.dragged() {
+            ui.ctx().request_repaint();
+            let next = shown_h + handle.drag_delta().y;
+            self.running_list_height = Some(next.clamp(RUNNING_PANE_MIN, floor_max));
         }
+    }
+
+    fn pane_split(ui: &mut egui::Ui) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), PANE_SPLIT),
+            Sense::click_and_drag(),
+        );
+        let color = if response.dragged() {
+            Color32::from_rgb(232, 196, 96)
+        } else if response.hovered() {
+            ui.visuals().widgets.hovered.fg_stroke.color
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke.color
+        };
+        ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, color));
+        if response.hovered() || response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        response.on_hover_text("Drag to resize the running clients and the script. Double-click to fit.")
     }
 
     pub fn tick(&mut self) {
@@ -1786,9 +1843,18 @@ impl Launcher {
                     .find(|client| Some(client.hwnd) == self.selected_hwnd)
                     .map(|client| self.client_choice(client))
                     .unwrap_or_else(|| "Select your RuneLite client here".to_string());
+                // Use the open space under this bar. The stock menu stops after a
+                // short list. The first frame of an egui popup is also capped by
+                // default_area_size, so lift that while the menu is built.
+                let menu_height = (ctx.screen_rect().height() - 130.0).clamp(360.0, 900.0);
+                let previous_area_h = ctx.style().spacing.default_area_size.y;
+                if previous_area_h < menu_height {
+                    ctx.style_mut(|style| style.spacing.default_area_size.y = menu_height);
+                }
                 egui::ComboBox::from_id_salt("client")
                     .selected_text(selected_text)
                     .width(520.0)
+                    .height(menu_height)
                     .show_ui(ui, |ui| {
                         if self.clients.is_empty() {
                             ui.label("Open RuneLite, then press Refresh.");
@@ -1798,6 +1864,9 @@ impl Launcher {
                             ui.selectable_value(&mut self.selected_hwnd, Some(client.hwnd), label);
                         }
                     });
+                if previous_area_h < menu_height {
+                    ctx.style_mut(|style| style.spacing.default_area_size.y = previous_area_h);
+                }
                 if ui.button("Refresh").clicked() {
                     self.refresh_clients();
                 }
@@ -2016,8 +2085,6 @@ impl Launcher {
                 ui.disable();
             }
             self.running_panel(ui);
-            ui.add_space(8.0);
-            ui.separator();
             ui.add_space(6.0);
             let selected = self.selected.and_then(|index| self.scripts.get(index).cloned());
             if let Some(script) = &selected {
@@ -2048,7 +2115,13 @@ impl Launcher {
                     }
                 });
                 ui.add_space(8.0);
-                ScrollArea::vertical().id_salt("description").max_height(ui.available_height() - 40.0).show(ui, |ui| {
+                // Cap the description so the Run row stays on screen.
+                let desc_h = (ui.available_height() - 44.0).max(24.0);
+                ScrollArea::vertical()
+                    .id_salt("description")
+                    .max_height(desc_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     if let Some(runs) = script.included_runs() {
                         ui.label(RichText::new(runs).color(Color32::from_rgb(176, 196, 170)));
                         ui.add_space(6.0);
