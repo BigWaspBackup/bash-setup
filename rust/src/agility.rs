@@ -162,6 +162,8 @@ pub struct Settings {
     pub birdhouse: bool,
     pub return_method: String,
     pub stop_marks: String,
+    pub stack_marks: bool,
+    pub mark_laps: String,
     pub stop_termites: String,
     pub stop_shards: String,
     pub stop_tickets: String,
@@ -184,6 +186,8 @@ impl Default for Settings {
             birdhouse: false,
             return_method: "(none)".into(),
             stop_marks: "-1".into(),
+            stack_marks: false,
+            mark_laps: "10".into(),
             stop_termites: "-1".into(),
             stop_shards: "-1".into(),
             stop_tickets: "-1".into(),
@@ -284,6 +288,12 @@ impl Settings {
         {
             return Err("Farm / birdhouse runs need a return method for this course.".into());
         }
+        if course.name == "Ardougne Rooftop" && self.stack_marks {
+            let laps = self.mark_laps.trim().parse::<i32>().unwrap_or(0);
+            if laps < 1 {
+                return Err("Enter at least 1 lap between Ardougne mark pickups.".into());
+            }
+        }
         Ok(())
     }
 
@@ -307,6 +317,8 @@ impl Settings {
         settings.birdhouse = ini_bool(&section, "EnableBirdhouseRuns", false);
         settings.return_method = ini_get(&section, "BankReturnMethod").unwrap_or_else(|| "(none)".into());
         settings.stop_marks = ini_get(&section, "StopAtMarks").unwrap_or_else(|| "-1".into());
+        settings.stack_marks = ini_bool(&section, "ArdyStackMarks", false);
+        settings.mark_laps = ini_get(&section, "ArdyMarkLaps").unwrap_or_else(|| "10".into());
         settings.stop_termites = ini_get(&section, "StopAtTermites").unwrap_or_else(|| "-1".into());
         settings.stop_shards = ini_get(&section, "StopAtShards").unwrap_or_else(|| "-1".into());
         settings.stop_tickets = ini_get(&section, "StopAtTickets").unwrap_or_else(|| "-1".into());
@@ -341,6 +353,8 @@ impl Settings {
             ("EnableBirdhouseRuns", bool_text(self.birdhouse && self.supports_side_runs())),
             ("BankReturnMethod", return_method),
             ("StopAtMarks", int_text(&self.stop_marks)),
+            ("ArdyStackMarks", bool_text(self.stack_marks)),
+            ("ArdyMarkLaps", int_text(&self.mark_laps)),
             ("StopAtTermites", int_text(&self.stop_termites)),
             ("StopAtShards", int_text(&self.stop_shards)),
             ("StopAtTickets", int_text(&self.stop_tickets)),
@@ -452,6 +466,18 @@ pub fn course_ui(ui: &mut egui::Ui, settings: &mut Settings) {
     }
     if marks {
         number_row(ui, "Stop at marks (-1 = never)", &mut settings.stop_marks);
+    }
+    if settings.course == "Ardougne Rooftop" {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut settings.stack_marks, "Stack marks of grace");
+            crate::ui::help_tip(
+                ui,
+                "Ardougne marks stay until you log out or leave. The script skips them for about this many laps, varying a little each time, then picks up the stack. It also picks them up for one lap before a break, sleep, world hop, or farm run.",
+            );
+        });
+        if settings.stack_marks {
+            number_row(ui, "Laps between pickups", &mut settings.mark_laps);
+        }
     }
     if side_runs {
         ui.add_space(6.0);
