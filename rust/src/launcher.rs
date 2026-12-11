@@ -176,6 +176,10 @@ struct Running {
     overlay_owner_set: bool,
     /// Where the output window sits relative to its RuneLite window.
     anchor: OutputAnchor,
+    /// The player's live choice. Pause and stop still allow real input until the script is running.
+    block_real_input: AtomicBool,
+    /// Remote input was enabled when this script started, so the live toggle is shown.
+    remote_input: bool,
     /// Short Simba process that turns real input back on after a forced stop.
     release: Option<Child>,
     release_at: Option<Instant>,
@@ -205,6 +209,7 @@ struct OverlayDemo {
     /// Dragging this preview updates the offset the next script will use.
     writes_saved: bool,
     owner_set: bool,
+    input_blocked: bool,
 }
 
 pub struct Launcher {
@@ -1486,6 +1491,7 @@ impl Launcher {
 
     fn running_panel(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Running").strong());
+        let remote_input = self.remote_input;
         let alive: Vec<&Running> = self.runs.iter().filter(|run| run.active()).collect();
         if alive.is_empty() {
             ui.label(RichText::new("No scripts running.").weak());
@@ -1545,6 +1551,13 @@ impl Launcher {
                                 if held_button(ui, [88.0, 30.0], pause_label, !stopping) {
                                     let next = if paused { CTRL_RESUME } else { CTRL_PAUSE };
                                     run.ctrl.store(next, Ordering::Relaxed);
+                                }
+                                if remote_input {
+                                    let blocked = run.block_real_input.load(Ordering::Relaxed);
+                                    let label = if blocked { "Allow input" } else { "Block input" };
+                                    if held_button(ui, [108.0, 30.0], label, !stopping) {
+                                        toggle_real_input(run);
+                                    }
                                 }
                                 let (state, color) = if stopping {
                                     ("Stopping", Color32::from_rgb(168, 168, 176))
@@ -2471,6 +2484,7 @@ impl Launcher {
                 OverlayCommand::Pause => run.ctrl.store(CTRL_PAUSE, Ordering::Relaxed),
                 OverlayCommand::Start => run.ctrl.store(CTRL_RESUME, Ordering::Relaxed),
                 OverlayCommand::Stop => run.stop.store(true, Ordering::Relaxed),
+                OverlayCommand::ToggleInput => toggle_real_input(run),
                 OverlayCommand::Hide => run.overlay_hidden.store(true, Ordering::Relaxed),
                 OverlayCommand::Show => run.overlay_hidden.store(false, Ordering::Relaxed),
                 OverlayCommand::Settings => open_settings = true,
@@ -2628,6 +2642,8 @@ impl Launcher {
             pause_enabled: !demo.stopped && demo.frozen.is_none(),
             stop_enabled: !demo.stopped,
             stop_label: "Stop",
+            input_toggle: true,
+            input_blocked: demo.input_blocked,
             collapsed,
             demo: true,
             style,
@@ -2675,6 +2691,7 @@ impl Launcher {
                     demo.stopped = true;
                 }
             }
+            OverlayCommand::ToggleInput => demo.input_blocked = !demo.input_blocked,
             OverlayCommand::Hide => demo.hidden = true,
             OverlayCommand::Show => demo.hidden = false,
             OverlayCommand::Close => close = true,
@@ -3226,6 +3243,8 @@ impl Launcher {
                     output_hidden: Arc::new(AtomicBool::new(false)),
                     overlay_hidden: Arc::new(AtomicBool::new(false)),
                     overlay_owner_set: false,
+                    block_real_input: AtomicBool::new(self.block_real_input && self.remote_input),
+                    remote_input: self.remote_input,
                     anchor: OutputAnchor::default(),
                     release: None,
                     release_at: None,
@@ -3275,12 +3294,14 @@ impl Launcher {
             if !run.stopping() {
                 let ctrl = run.ctrl.swap(0, Ordering::Relaxed);
                 if ctrl == CTRL_PAUSE {
+                    set_real_input_gate(run.pid, false);
                     if let Some(stdin) = run.stdin.as_mut() {
                         if send_simba_state(stdin, SIMBA_PAUSED) {
                             run.paused.store(true, Ordering::Relaxed);
                         }
                     }
                 } else if ctrl == CTRL_RESUME {
+                    set_real_input_gate(run.pid, run.block_real_input.load(Ordering::Relaxed));
                     if let Some(stdin) = run.stdin.as_mut() {
                         if send_simba_state(stdin, SIMBA_RUNNING) {
                             run.paused.store(false, Ordering::Relaxed);
@@ -3295,6 +3316,7 @@ impl Launcher {
             let mut forced = false;
             if run.stopping() && run.child.is_some() {
                 if !run.stop_sent {
+                    set_real_input_gate(run.pid, false);
                     if let Some(stdin) = run.stdin.as_mut() {
                         let _ = send_simba_state(stdin, SIMBA_STOP);
                     }
@@ -3433,6 +3455,38 @@ fn stopping_button(ui: &mut egui::Ui, size: [f32; 2], stopping: bool) -> bool {
             .clicked()
     })
     .inner
+}
+
+fn toggle_real_input(run: &Running) {
+    let blocked = !run.block_real_input.fetch_xor(true, Ordering::Relaxed);
+    if !run.paused.load(Ordering::Relaxed) && !run.stopping() {
+        set_real_input_gate(run.pid, blocked);
+    }
+}
+
+/// 0 allows the player's mouse and keyboard. 1 blocks them. The injected client keeps this byte.
+fn set_real_input_gate(pid: u32, block: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_WRITE};
+
+        let name: Vec<u16> = format!("Local\\RemoteInput_RealInput_{pid}\0").encode_utf16().collect();
+        let Ok(mapping) = OpenFileMappingW(FILE_MAP_WRITE.0, false, PCWSTR(name.as_ptr())) else {
+            return;
+        };
+        let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 1);
+        if !view.Value.is_null() {
+            *(view.Value as *mut u8) = if block { 1 } else { 0 };
+            let _ = UnmapViewOfFile(view);
+        }
+        let _ = CloseHandle(mapping);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, block);
+    }
 }
 
 fn held_button(ui: &mut egui::Ui, size: [f32; 2], label: &str, enabled: bool) -> bool {
@@ -4287,6 +4341,8 @@ fn live_overlay_model(
         pause_enabled: !paused && !stopping,
         stop_enabled: !stopping,
         stop_label: if stopping { "Stopping" } else { "Stop" },
+        input_toggle: run.remote_input,
+        input_blocked: run.block_real_input.load(Ordering::Relaxed),
         collapsed: run.overlay_hidden.load(Ordering::Relaxed),
         demo: false,
         style,

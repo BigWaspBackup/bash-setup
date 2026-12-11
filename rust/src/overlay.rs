@@ -82,6 +82,7 @@ pub enum OverlayCommand {
     Pause,
     Start,
     Stop,
+    ToggleInput,
     Hide,
     Show,
     Close,
@@ -132,6 +133,10 @@ pub struct Model {
     pub pause_enabled: bool,
     pub stop_enabled: bool,
     pub stop_label: &'static str,
+    /// Show the live block-input button. Off when remote input itself is off.
+    pub input_toggle: bool,
+    /// The player's choice. Pause and stop still allow real input until the script runs again.
+    pub input_blocked: bool,
     pub collapsed: bool,
     pub demo: bool,
     pub style: Style,
@@ -1087,6 +1092,10 @@ fn paint_card(ui: &mut egui::Ui, model: &Model) -> Feedback {
     });
     ui.add_space(4.0);
     merge(&mut feedback, control_buttons(ui, model, button_h));
+    if model.input_toggle {
+        ui.add_space(4.0);
+        merge(&mut feedback, input_toggle_button(ui, model, ui.available_width(), button_h));
+    }
     feedback
 }
 
@@ -1113,6 +1122,9 @@ fn paint_slim(ui: &mut egui::Ui, model: &Model) -> Feedback {
                 feedback.command = OverlayCommand::Stop;
             }
             merge(&mut feedback, run_button_sized(ui, model, button_h * 2.2, button_h, font));
+            if model.input_toggle {
+                merge(&mut feedback, input_toggle_button(ui, model, button_h * 4.6, button_h));
+            }
             let rest = ui.available_width().max(40.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(rest, button_h),
@@ -1195,6 +1207,9 @@ fn paint_bar(ui: &mut egui::Ui, model: &Model) -> Feedback {
                 feedback.command = OverlayCommand::Stop;
             }
             merge(&mut feedback, run_button_sized(ui, model, button_h * 2.2, button_h, font));
+            if model.input_toggle {
+                merge(&mut feedback, input_toggle_button(ui, model, button_h * 4.6, button_h));
+            }
             if let Some(revision) = stat_value(&model.stats, "Revision") {
                 if !revision.is_empty() {
                     ui.label(RichText::new(format!("rev {revision}")).size(11.0).color(LABEL_INK));
@@ -1422,6 +1437,25 @@ fn paint_extra_rows(ui: &mut egui::Ui, model: &Model, font: f32) {
             });
         }
     });
+}
+
+fn input_toggle_button(ui: &mut egui::Ui, model: &Model, width: f32, height: f32) -> Feedback {
+    let mut feedback = Feedback::default();
+    let label = if model.input_blocked { "Allow input" } else { "Block input" };
+    let hover = if model.input_blocked {
+        "Your mouse and keyboard are blocked while the script is running. Click to allow them."
+    } else {
+        "Your mouse and keyboard can control the game. Click to block them while the script runs."
+    };
+    let button = if model.input_blocked {
+        Button::new(label).fill(Color32::from_rgb(46, 118, 68))
+    } else {
+        Button::new(label)
+    };
+    if ui.add_sized([width.max(96.0), height], button).on_hover_text(hover).clicked() {
+        feedback.command = OverlayCommand::ToggleInput;
+    }
+    feedback
 }
 
 fn control_buttons(ui: &mut egui::Ui, model: &Model, height: f32) -> Feedback {

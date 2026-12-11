@@ -143,6 +143,7 @@ pub fn validate(script: &str, values: &HashMap<String, String>) -> Result<(), St
             }
         }
         Kind::Mine => crate::mining::validate(values)?,
+        Kind::FreeMine => validate_free_mine(values)?,
         Kind::Bank => {
             let mode = text(values, "Mode");
             match mode.as_str() {
@@ -163,6 +164,86 @@ pub fn validate(script: &str, values: &HashMap<String, String>) -> Result<(), St
     Ok(())
 }
 
+struct FreeMineSite {
+    name: &'static str,
+    ores: &'static [&'static str],
+    bank: bool,
+}
+
+const FREE_MINES: &[FreeMineSite] = &[
+    FreeMineSite { name: "Lumbridge Swamp East Mine", ores: &["Copper", "Tin"], bank: false },
+    FreeMineSite { name: "Varrock East Mine", ores: &["Copper", "Tin", "Iron"], bank: true },
+    FreeMineSite { name: "Al Kharid Mine", ores: &["Iron"], bank: false },
+];
+
+fn free_mine(name: &str) -> &'static FreeMineSite {
+    FREE_MINES.iter().find(|site| site.name.eq_ignore_ascii_case(name)).unwrap_or(&FREE_MINES[0])
+}
+
+fn listed(options: &[&str], value: &str) -> bool {
+    options.iter().any(|option| option.eq_ignore_ascii_case(value))
+}
+
+fn free_mine_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
+    let names: Vec<&str> = FREE_MINES.iter().map(|site| site.name).collect();
+    let mut location = text(values, "Location");
+    if !listed(&names, &location) {
+        location = FREE_MINES[0].name.to_string();
+    }
+    choose_tip(
+        ui,
+        "free-mine-location",
+        "Location",
+        "Lumbridge Swamp and Al Kharid drop the ore. Varrock East can drop it or bank it.",
+        &mut location,
+        &names,
+    );
+    let site = free_mine(&location);
+    values.insert("Location".into(), site.name.to_string());
+
+    let mut ore = text(values, "Ore");
+    if !listed(site.ores, &ore) {
+        ore = site.ores[0].to_string();
+    }
+    choose_tip(ui, "free-mine-ore", "Ore", "Only ores at the selected mine are listed.", &mut ore, site.ores);
+    values.insert("Ore".into(), ore);
+
+    let mut modes = vec!["Powermine"];
+    if site.bank {
+        modes.push("Bank");
+    }
+    let mut mode = text(values, "Mode");
+    if !listed(&modes, &mode) {
+        mode = "Powermine".to_string();
+    }
+    choose_tip(
+        ui,
+        "free-mine-mode",
+        "Mode",
+        "Powermine drops the ore. Bank walks to the Varrock east bank and keeps the pickaxe.",
+        &mut mode,
+        &modes,
+    );
+    values.insert("Mode".into(), mode);
+    ui.add_space(8.0);
+    ui.label(RichText::new("This is the free version. For more mines and features, use the premium AIO Mining.").weak());
+}
+
+fn validate_free_mine(values: &HashMap<String, String>) -> Result<(), String> {
+    let location = text(values, "Location");
+    let Some(site) = FREE_MINES.iter().find(|site| site.name.eq_ignore_ascii_case(&location)) else {
+        return Err("Pick a location in Free Mining.".into());
+    };
+    let ore = text(values, "Ore");
+    if !listed(site.ores, &ore) {
+        return Err(format!("{location} does not have {ore}."));
+    }
+    if text(values, "Mode").eq_ignore_ascii_case("Bank") && !site.bank {
+        return Err(format!("{location} only drops the ore."));
+    }
+    Ok(())
+}
+
 pub fn show(ui: &mut Ui, script: &str, values: &mut HashMap<String, String>) {
     let Some(spec) = spec_for(script) else {
         return;
@@ -172,6 +253,7 @@ pub fn show(ui: &mut Ui, script: &str, values: &mut HashMap<String, String>) {
     match spec.kind {
         Kind::Fish => fish_page(ui, values),
         Kind::Mine => crate::mining::show(ui, values),
+        Kind::FreeMine => free_mine_page(ui, values),
         Kind::Wood => wood_page(ui, values),
         Kind::Cook => cook_page(ui, values),
         Kind::Anvil => anvil_page(ui, values),
@@ -232,6 +314,7 @@ enum Kind {
     Lunar,
     Salvage,
     Rows,
+    FreeMine,
 }
 
 fn spec_for(name: &str) -> Option<&'static Spec> {
@@ -983,6 +1066,21 @@ fn bank_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
             line_edit(ui, "Tool", "Tool used on the material. Example: Chisel, Needle, or Sacred oil.", values, "ToolItem");
             line_edit(ui, "Material", "Material the tool is used on. Example: Soft clay or Magic logs.", values, "MaterialItem");
             line_edit(ui, "Make text", "Make-interface option. Leave blank when there is no choice.", values, "MakeText");
+            line_edit(
+                ui,
+                "Withdraw Amount",
+                "Leave blank for default. Enter an amount when processing one item creates more than one product.",
+                values,
+                "WithdrawX",
+            );
+            let withdraw = text(values, "WithdrawX").trim().to_string();
+            let withdraw_bad = match withdraw.parse::<u32>() {
+                Ok(amount) => !(1..=27).contains(&amount),
+                Err(_) => true,
+            };
+            if !withdraw.is_empty() && withdraw_bad {
+                ui.label(RichText::new("Withdraw Amount should be blank, or a number from 1 to 27.").weak());
+            }
         }
         "5" => {
             choose_index(
@@ -1273,7 +1371,7 @@ const SMELT_KEYS: &[&str] = &[
     "BankReturnMethod",
 ];
 const BANK_KEYS: &[&str] = &[
-    "Mode", "Bank", "Spell", "PrimaryItem", "SecondaryItem", "ToolItem", "MaterialItem", "MakeText", "FastEnchanting", "AlchTab",
+    "Mode", "Bank", "Spell", "PrimaryItem", "SecondaryItem", "ToolItem", "MaterialItem", "MakeText", "WithdrawX", "FastEnchanting", "AlchTab",
     "EnableFarmRuns", "EnableBirdhouse", "FarmReturnMethod", "BirdhouseReturnMethod", "BankReturnMethod",
 ];
 
@@ -1367,6 +1465,7 @@ pub fn activity_chances(script: &str) -> &'static [ActivityChance] {
 static SPECS: &[Spec] = &[
     account(&["AIO Fishing"], " AIO Fishing Settings", FISH_KEYS, Kind::Fish),
     account(&["AIO Mining"], " AIO Mining Settings", MINE_KEYS, Kind::Mine),
+    account(&["Free Mining"], " Free Mining Settings", &["Location", "Ore", "Mode"], Kind::FreeMine),
     account(&["AIO Woodcutting"], " AIO Woodcutting Settings", WOOD_KEYS, Kind::Wood),
     account(&["AIO Cooker"], " BA AIO Cooker Settings", COOK_KEYS, Kind::Cook),
     account(&["AIO Smelter and Jewelry", "AIO Smelter"], " BA AIO Smelter Settings", SMELT_KEYS, Kind::Smelt),
