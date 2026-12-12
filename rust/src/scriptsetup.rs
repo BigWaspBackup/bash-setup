@@ -132,10 +132,30 @@ pub fn save(configs: &Path, script: &str, account: &str, values: &HashMap<String
     std::fs::write(path, next).map_err(|error| format!("Could not save the script settings: {error}"))
 }
 
+fn rogues_den(script: &str) -> bool {
+    script.eq_ignore_ascii_case("Rogues Den")
+        || script.eq_ignore_ascii_case("Rogue's Den")
+        || script.eq_ignore_ascii_case("Rogues' Den")
+}
+
+fn validate_rogues(values: &HashMap<String, String>) -> Result<(), String> {
+    let raw = text(values, "SuperEnergyAt").trim().to_string();
+    let Ok(target) = raw.parse::<i32>() else {
+        return Err("Super energy target must be a number from 50 to 100.".into());
+    };
+    if !(50..=100).contains(&target) {
+        return Err("Super energy target must be a number from 50 to 100.".into());
+    }
+    Ok(())
+}
+
 pub fn validate(script: &str, values: &HashMap<String, String>) -> Result<(), String> {
     let Some(spec) = spec_for(script) else {
         return Ok(());
     };
+    if rogues_den(script) {
+        validate_rogues(values)?;
+    }
     match spec.kind {
         Kind::Fish | Kind::Wood | Kind::Cook | Kind::Anvil | Kind::Shop => {
             if text(values, "Location").is_empty() {
@@ -469,6 +489,21 @@ fn number_box_tip(ui: &mut Ui, label: &str, tip: &str, values: &mut HashMap<Stri
     field_label(ui, label, tip, false);
     ui.text_edit_singleline(&mut value);
     values.insert(key.to_string(), value);
+}
+
+fn super_energy_line(ui: &mut Ui, values: &mut HashMap<String, String>) {
+    let mut on = flag(values, "UseSuperEnergy", true);
+    let mut target = text(values, "SuperEnergyAt");
+    if target.is_empty() {
+        target = "80".to_string();
+    }
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut on, "Drink super energy before starting a run until energy is");
+        ui.add(egui::TextEdit::singleline(&mut target).desired_width(48.0));
+        crate::ui::help_tip(ui, "Drinks super energy until energy is at or passed this value.");
+    });
+    values.insert("UseSuperEnergy".to_string(), if on { "true" } else { "false" }.to_string());
+    values.insert("SuperEnergyAt".to_string(), target);
 }
 
 const TIP_FARM: &str = "Pause the main activity for a farm run when the timer is due, then come back.";
@@ -1326,7 +1361,13 @@ fn rows_page(ui: &mut Ui, rows: &[Row], values: &mut HashMap<String, String>) {
             RowKind::Check(default) => {
                 checkbox_tip(ui, row.label, row.tip, values, row.key, default);
             }
-            RowKind::Number(default) => number_box_tip(ui, row.label, row.tip, values, row.key, default),
+            RowKind::Number(default) => {
+                if row.key == "SuperEnergyAt" {
+                    super_energy_line(ui, values);
+                } else {
+                    number_box_tip(ui, row.label, row.tip, values, row.key, default);
+                }
+            }
         }
     }
 }
@@ -1851,6 +1892,25 @@ static SPECS: &[Spec] = &[
             tip(check("PowerCut", "Power cut", false), "Drop the logs instead of banking them."),
         ],
     ),
+    rows(
+        &["Rogues Den", "Rogue's Den", "Rogues' Den"],
+        " Rogues Den Settings",
+        &["UseStamina", "UseSuperEnergy", "SuperEnergyAt", "CrateGoal"],
+        &[
+            tip(
+                check("UseStamina", "Drink stamina potion before starting a run", true),
+                "Drinks one stamina dose at the bank before each run.",
+            ),
+            tip(
+                number("SuperEnergyAt", "Drink super energy before starting a run until energy is", "80"),
+                "Drinks super energy until energy is at or passed this value.",
+            ),
+            tip(
+                number("CrateGoal", "Stop after this many crates", "5"),
+                "Stop after this many Rogue equipment crates.",
+            ),
+        ],
+    ),
     rows(&["Ardy Superheat Iron"], "", &[], &[]),
     rows(&["Barronite Miner"], "", &[], &[]),
     rows(&["Free High Alchemy"], "", &[], &[]),
@@ -1866,6 +1926,19 @@ static SPECS: &[Spec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rogues_den_uses_the_script_settings() {
+        let spec = spec_for("Rogue's Den").expect("rogues den spec");
+        assert_eq!(spec.suffix, " Rogues Den Settings");
+        assert!(spec.file.is_none());
+        assert_eq!(spec.keys, ["UseStamina", "UseSuperEnergy", "SuperEnergyAt", "CrateGoal"]);
+        assert!(validate_rogues(&HashMap::from([("SuperEnergyAt".into(), "80".into())])).is_ok());
+        assert!(validate_rogues(&HashMap::from([("SuperEnergyAt".into(), "49".into())])).is_err());
+        assert!(spec_for("Rogues Den").is_some());
+        assert!(!side_runs_enabled(&HashMap::new()).0);
+        assert!(!side_runs_enabled(&HashMap::new()).1);
+    }
 
     #[test]
     fn tormented_demons_lists_the_script_form_options() {
