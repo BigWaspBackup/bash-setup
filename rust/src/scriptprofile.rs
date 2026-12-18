@@ -147,6 +147,10 @@ pub struct Editor {
     house: crate::house::Dialog,
     pub error: String,
     close_prompt: bool,
+    /// Launcher-wide. The account page can control this PC while it is on.
+    pub remote_enabled: bool,
+    /// Launcher-wide. The account page is shown Client 1, Client 2, and so on.
+    pub remote_anonymous: bool,
 }
 
 impl Editor {
@@ -410,6 +414,8 @@ impl Editor {
             house: crate::house::Dialog::load(paths, &settings_key, selected),
             error: String::new(),
             close_prompt: false,
+            remote_enabled: true,
+            remote_anonymous: false,
         }
     }
 
@@ -730,7 +736,15 @@ pub fn show(ctx: &egui::Context, paths: &SimbaPaths, editor: &mut Editor) -> Edi
                                 .run_script
                                 .as_ref()
                                 .is_some_and(|script| script.name.eq_ignore_ascii_case("Tormented Demons"));
-                            webhook_page(ui, &mut editor.webhook, &mut editor.show_webhook, &account, ping_rare);
+                            webhook_page(
+                                ui,
+                                &mut editor.webhook,
+                                &mut editor.show_webhook,
+                                &account,
+                                ping_rare,
+                                &mut editor.remote_enabled,
+                                &mut editor.remote_anonymous,
+                            );
                         }
                         Page::Farm => {
                             let account = editor.selected_name();
@@ -1352,7 +1366,34 @@ fn antiban_page(
     });
 }
 
-fn webhook_page(ui: &mut egui::Ui, webhook: &mut Webhook, show_url: &mut bool, account: &str, ping_rare: bool) {
+fn webhook_page(
+    ui: &mut egui::Ui,
+    webhook: &mut Webhook,
+    show_url: &mut bool,
+    account: &str,
+    ping_rare: bool,
+    remote_enabled: &mut bool,
+    remote_anonymous: &mut bool,
+) {
+    tip_check(
+        ui,
+        remote_enabled,
+        "Allow remote control from bashscripts.shop",
+        "When this is on, this launcher reports the script name, account, and runtime to your account page, and that page can start, stop, pause, or request a screenshot. Turn it off to send nothing.",
+    );
+    ui.add_space(4.0);
+    tip_check(
+        ui,
+        remote_anonymous,
+        "Anonymous account name",
+        "The account page shows Client 1, Client 2, and so on. The RuneScape name is not sent.",
+    );
+    ui.label(
+        RichText::new("Privacy: this is not written to our logs. The latest check-in is deleted after 10 minutes.")
+            .weak()
+            .small(),
+    );
+    ui.add_space(10.0);
     for_account(ui, account);
     tip_check(
         ui,

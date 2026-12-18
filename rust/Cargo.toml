@@ -1,6 +1,6 @@
 [package]
 name = "bash-setup"
-version = "2.1.28"
+version = "2.1.29"
 edition = "2021"
 authors = ["BigAussie"]
 description = "BASH Launcher 2.0 — Windows installer (bash-setup.exe) and launcher (BASH.exe) for Simba, SRL-B, BashLib and scripts"
@@ -36,6 +36,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
     "Win32_UI_Shell",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_RestartManager",

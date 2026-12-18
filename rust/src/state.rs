@@ -133,6 +133,25 @@ pub struct BashState {
     /// RuneLite account names are shown as Hidden outside account settings.
     #[serde(default)]
     pub anonymous: bool,
+    /// The account page can see this launcher and send start, stop, pause, screenshot, and stats.
+    #[serde(default)]
+    pub remote_control: bool,
+    /// Account page sees Client 1, Client 2, and so on instead of the RuneScape name.
+    #[serde(default)]
+    pub remote_anonymous: bool,
+    /// Last script started from this launcher, so the account page can start it again.
+    #[serde(default)]
+    pub last_remote_script: LastRemoteScript,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LastRemoteScript {
+    #[serde(default)]
+    pub account: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 fn default_true() -> bool {

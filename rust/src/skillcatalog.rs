@@ -236,6 +236,7 @@ pub static WOOD: &[Place] = &[
     Place { name: "Isle of Souls", methods: &["Teak"], modes: &["Powercut", "Fletch and drop"], extras: &["Teak stock"], returns: &[], side: false, fire: false },
     Place { name: "Prifddinas", methods: &["Teak", "Mahogany", "Yew", "Magic"], modes: &["Powercut", "Bank", "Fletch and drop", "Fletch and bank"], extras: &["Teak stock", "Mahogany stock", "Arrow shaft", "Yew shortbow", "Yew longbow", "Yew stock", "Yew shield", "Magic shortbow", "Magic longbow", "Magic stock", "Magic shield"], returns: &["Teleport crystal"], side: true, fire: false },
     Place { name: "Neitiznot", methods: &["Arctic pine"], modes: &["Powercut", "Bank"], extras: &[], returns: &["Enchanted Lyre"], side: true, fire: false },
+    Place { name: "Hosidius", methods: &["Oak"], modes: &["Powercut", "Bank", "Fletch and drop", "Fletch and bank"], extras: &["Arrow shaft", "Oak shortbow", "Oak longbow", "Oak stock", "Oak shield"], returns: &["Xeric's talisman", "Rada's blessing 3", "Rada's blessing 4"], side: true, fire: false },
 ];
 
 pub static FOODS: &[(&str, bool)] = &[

@@ -127,6 +127,8 @@ fn format_bytes(bytes: u64) -> String {
 enum NetMsg {
     Catalog { gen: u64, result: Result<(Vec<RemoteScript>, String), String> },
     Download { id: String, result: Result<PathBuf, String> },
+    Remote(crate::remote::Poll),
+    RemoteNote(String),
     Releases { name: String, result: Result<Vec<versions::ListedRelease>, String> },
     LibInstalled { name: String, result: Result<String, String> },
     Discord(catalog::DiscordLogin),
@@ -312,6 +314,16 @@ pub struct Launcher {
     record_seconds: i32,
     /// RuneLite account names are shown as Hidden outside account settings.
     anonymous: bool,
+    /// The account page can see this launcher and queue commands for it.
+    remote_control: bool,
+    /// The account page is sent Client 1, Client 2, and so on instead of the RuneScape name.
+    remote_anonymous: bool,
+    last_remote_poll: Option<Instant>,
+    remote_wait: Duration,
+    remote_polling: bool,
+    /// After a remote restart, close and open RuneLite once the script stop has been sent.
+    restart_runelite_at: Option<Instant>,
+    last_remote_script: crate::state::LastRemoteScript,
     /// Accepted license key is visible until the launcher is closed.
     show_license: bool,
     /// Script to run after its update download finishes.
@@ -408,6 +420,13 @@ impl Launcher {
             record_crashes: false,
             record_seconds: 30,
             anonymous: false,
+            remote_control: false,
+            remote_anonymous: false,
+            last_remote_poll: None,
+            remote_wait: Duration::from_secs(5),
+            remote_polling: false,
+            restart_runelite_at: None,
+            last_remote_script: crate::state::LastRemoteScript::default(),
             show_license: false,
             run_after_update: None,
             profile_editor: None,
@@ -453,6 +472,9 @@ impl Launcher {
         let remote = crate::wasplib::load(&self.paths.wasplib_config());
         let recording = crate::wasplib::load_recording(&self.paths.wasplib_config());
         self.anonymous = state.anonymous;
+        self.remote_control = state.remote_control;
+        self.remote_anonymous = state.remote_anonymous;
+        self.last_remote_script = state.last_remote_script;
         self.remote_input = remote.enabled;
         self.block_real_input = remote.block_real_input;
         self.record_crashes = recording.enabled;
@@ -1017,6 +1039,24 @@ impl Launcher {
         let path = self.paths.state_file();
         let mut state = crate::state::BashState::load(&path);
         state.anonymous = self.anonymous;
+        let _ = state.save(&path);
+    }
+
+    fn save_remote_control(&self) {
+        let path = self.paths.state_file();
+        let mut state = crate::state::BashState::load(&path);
+        state.remote_control = self.remote_control;
+        state.remote_anonymous = self.remote_anonymous;
+        let _ = state.save(&path);
+    }
+
+    fn remember_remote_script(&mut self, account: &str, id: &str, name: &str) {
+        self.last_remote_script.account = account.to_string();
+        self.last_remote_script.id = id.to_string();
+        self.last_remote_script.name = name.to_string();
+        let path = self.paths.state_file();
+        let mut state = crate::state::BashState::load(&path);
+        state.last_remote_script = self.last_remote_script.clone();
         let _ = state.save(&path);
     }
 
@@ -1729,6 +1769,16 @@ impl Launcher {
                         catalog::DiscordLogin::Failed(error) => self.status = error,
                     }
                 }
+                NetMsg::Remote(result) => {
+                    self.remote_polling = false;
+                    if self.remote_control {
+                        match result {
+                            crate::remote::Poll::Wait(wait) => self.remote_wait = wait,
+                            crate::remote::Poll::Command(command) => self.apply_remote_command(command),
+                        }
+                    }
+                }
+                NetMsg::RemoteNote(note) => self.status = note,
                 NetMsg::Changelog { gen, result } => {
                     if gen != self.changelog_gen {
                         continue;
@@ -1742,7 +1792,293 @@ impl Launcher {
             }
         }
         self.poll_runs();
+        self.poll_restart_runelite();
         self.poll_library_check();
+        self.poll_remote();
+    }
+
+    fn poll_remote(&mut self) {
+        if !self.remote_control || self.remote_polling {
+            return;
+        }
+        if self.license_key.trim().is_empty() || self.install_id.trim().is_empty() {
+            return;
+        }
+        let due = self
+            .last_remote_poll
+            .map(|at| at.elapsed() >= self.remote_wait)
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.remote_polling = true;
+        self.last_remote_poll = Some(Instant::now());
+        let report = self.remote_report();
+        let key = self.license_key.clone();
+        let install_id = self.install_id.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = crate::remote::poll(&key, &install_id, &report);
+            let _ = tx.send(NetMsg::Remote(result));
+        });
+    }
+
+    fn remote_restart(&mut self) -> String {
+        for run in &self.runs {
+            if run.active() {
+                run.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        self.restart_runelite_at = Some(Instant::now() + Duration::from_millis(900));
+        "Restarting RuneLite.".into()
+    }
+
+    fn poll_restart_runelite(&mut self) {
+        if !self.restart_runelite_at.is_some_and(|at| Instant::now() >= at) {
+            return;
+        }
+        self.restart_runelite_at = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let note = match crate::profile::restart_runelite() {
+                Ok(()) => "RuneLite is restarting.".to_string(),
+                Err(error) => error,
+            };
+            let _ = tx.send(NetMsg::RemoteNote(note));
+        });
+    }
+
+    fn remote_report(&self) -> crate::remote::Report {
+        let mut runs = Vec::new();
+        for run in &self.runs {
+            if !run.active() {
+                continue;
+            }
+            let state = if run.stopping() {
+                "stopping"
+            } else if run.paused.load(Ordering::Relaxed) {
+                "paused"
+            } else {
+                "running"
+            };
+            runs.push(crate::remote::RunReport {
+                id: run.id.to_string(),
+                account: self.label_for_account(&run.account),
+                script: run.name.clone(),
+                state: state.into(),
+                runtime_sec: run.started.elapsed().as_secs(),
+                stats: run
+                    .stats
+                    .iter()
+                    .take(16)
+                    .map(|(label, value)| crate::remote::StatLine {
+                        label: label.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+            });
+        }
+        crate::remote::Report {
+            runs,
+            accounts: self.clients.iter().map(|client| self.label_for_account(&client.account())).collect(),
+            last_account: self.label_for_account(&self.last_remote_script.account),
+            last_script_id: self.last_remote_script.id.clone(),
+            last_script_name: self.last_remote_script.name.clone(),
+        }
+    }
+
+    /// Real RuneScape names paired with the label sent to the account page.
+    fn remote_account_labels(&self) -> Vec<(String, String)> {
+        let mut real = Vec::new();
+        let mut push = |name: &str| {
+            let name = name.trim();
+            if name.is_empty() {
+                return;
+            }
+            if !real.iter().any(|have: &String| have.eq_ignore_ascii_case(name)) {
+                real.push(name.to_string());
+            }
+        };
+        for client in &self.clients {
+            push(&client.account());
+        }
+        for run in &self.runs {
+            if run.active() {
+                push(&run.account);
+            }
+        }
+        push(&self.last_remote_script.account);
+        real.into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let label = if self.remote_anonymous {
+                    format!("Client {}", index + 1)
+                } else {
+                    name.clone()
+                };
+                (name, label)
+            })
+            .collect()
+    }
+
+    fn label_for_account(&self, real: &str) -> String {
+        self.remote_account_labels()
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(real))
+            .map(|(_, label)| label)
+            .unwrap_or_else(|| real.to_string())
+    }
+
+    fn real_account_for_label(&self, label: &str) -> String {
+        if label.is_empty() || !self.remote_anonymous {
+            return label.to_string();
+        }
+        self.remote_account_labels()
+            .into_iter()
+            .find(|(_, shown)| shown.eq_ignore_ascii_case(label))
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| label.to_string())
+    }
+
+    fn apply_remote_command(&mut self, mut command: crate::remote::Command) {
+        command.account = self.real_account_for_label(&command.account);
+        log_line(&format!("remote command {}", command.action));
+        let key = self.license_key.clone();
+        let install_id = self.install_id.clone();
+        let command_id = command.id.clone();
+        thread::spawn(move || crate::remote::ack(&key, &install_id, &command_id));
+        let note = match command.action.as_str() {
+            "stop" => self.remote_stop(&command),
+            "pause" => self.remote_pause(&command, true),
+            "resume" => self.remote_pause(&command, false),
+            "start" => self.remote_start(&command),
+            "restart" => self.remote_restart(),
+            "screenshot" => {
+                self.remote_deliver(&command);
+                String::new()
+            }
+            "stats" => String::new(),
+            _ => "Unknown remote command.".into(),
+        };
+        if !note.is_empty() {
+            self.status = note;
+        }
+    }
+
+    fn remote_run_index(&self, command: &crate::remote::Command) -> Option<usize> {
+        if !command.run_id.is_empty() {
+            if let Some(index) = self
+                .runs
+                .iter()
+                .position(|run| run.active() && run.id.to_string() == command.run_id)
+            {
+                return Some(index);
+            }
+        }
+        if !command.account.is_empty() {
+            if let Some(index) = self.runs.iter().position(|run| {
+                run.active() && run.account.eq_ignore_ascii_case(&command.account)
+            }) {
+                return Some(index);
+            }
+        }
+        let active: Vec<usize> = self
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| run.active())
+            .map(|(index, _)| index)
+            .collect();
+        if active.len() == 1 { Some(active[0]) } else { None }
+    }
+
+    fn remote_stop(&mut self, command: &crate::remote::Command) -> String {
+        let Some(index) = self.remote_run_index(command) else {
+            return "No script is running to stop.".into();
+        };
+        self.runs[index].stop.store(true, Ordering::Relaxed);
+        "Stopping the script.".into()
+    }
+
+    fn remote_pause(&mut self, command: &crate::remote::Command, pause: bool) -> String {
+        let Some(index) = self.remote_run_index(command) else {
+            return "No script is running.".into();
+        };
+        let next = if pause { CTRL_PAUSE } else { CTRL_RESUME };
+        self.runs[index].ctrl.store(next, Ordering::Relaxed);
+        if pause { "Pausing the script.".into() } else { "Resuming the script.".into() }
+    }
+
+    fn remote_start(&mut self, command: &crate::remote::Command) -> String {
+        let account = if command.account.is_empty() {
+            self.last_remote_script.account.clone()
+        } else {
+            command.account.clone()
+        };
+        let script_id = self.last_remote_script.id.clone();
+        let Some(script) = self.scripts.iter().find(|script| script.id == script_id).cloned() else {
+            return "Start a script from the launcher once, then the site can start it again.".into();
+        };
+        let hwnd = self
+            .clients
+            .iter()
+            .find(|client| !account.is_empty() && client.account().eq_ignore_ascii_case(&account))
+            .map(|client| client.hwnd)
+            .or_else(|| self.clients.first().filter(|_| self.clients.len() == 1).map(|client| client.hwnd));
+        let Some(hwnd) = hwnd else {
+            return "Open the client, then try Start again.".into();
+        };
+        if self.run_on_client(hwnd).is_some() {
+            return "That client already has a script running.".into();
+        }
+        self.selected_hwnd = Some(hwnd);
+        if !account.is_empty() && account != "Not logged in" && account != "RuneLite" {
+            self.agility_account = Some(account);
+        }
+        self.run(&script);
+        if self.agility_account.is_some() && !self.status.starts_with("Running ") {
+            self.agility_account = None;
+        }
+        if self.status.starts_with("Running ") {
+            "Started the last script.".into()
+        } else {
+            self.status.clone()
+        }
+    }
+
+    fn remote_deliver(&mut self, command: &crate::remote::Command) {
+        let Some(index) = self.remote_run_index(command) else {
+            self.status = "No script is running.".into();
+            return;
+        };
+        let hwnd = self.runs[index].hwnd;
+        let account = self.runs[index].account.clone();
+        let script = self.runs[index].name.clone();
+        let runtime_sec = self.runs[index].started.elapsed().as_secs();
+        let state = if self.runs[index].paused.load(Ordering::Relaxed) { "paused" } else { "running" };
+        let kind = command.action.clone();
+        let configs = self.paths.configs();
+        let license_key = self.license_key.clone();
+        let install_id = self.install_id.clone();
+        let simba = self.paths.simba_exe();
+        let root = self.paths.root.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let note = crate::remote::deliver(
+                &configs,
+                &account,
+                &kind,
+                &script,
+                state,
+                runtime_sec,
+                hwnd,
+                &simba,
+                &root,
+                &license_key,
+                &install_id,
+            );
+            let _ = tx.send(NetMsg::RemoteNote(note));
+        });
     }
 
     /// Library status is refreshed while the window stays open.
@@ -3060,8 +3396,20 @@ impl Launcher {
                 return;
             };
             editor.client_hwnd = self.selected_hwnd;
-            scriptprofile::show(ctx, &paths, editor)
+            editor.remote_enabled = self.remote_control;
+            editor.remote_anonymous = self.remote_anonymous;
+            let event = scriptprofile::show(ctx, &paths, editor);
+            event
         };
+        if let Some(editor) = self.profile_editor.as_ref() {
+            if editor.remote_enabled != self.remote_control || editor.remote_anonymous != self.remote_anonymous {
+                self.remote_control = editor.remote_enabled;
+                self.remote_anonymous = editor.remote_anonymous;
+                self.save_remote_control();
+                self.last_remote_poll = None;
+                self.remote_wait = Duration::from_secs(5);
+            }
+        }
         match event {
             scriptprofile::EditorEvent::None => {}
             scriptprofile::EditorEvent::Close => {
@@ -3214,6 +3562,7 @@ impl Launcher {
                     shown_account(self.anonymous, &client.account())
                 ));
                 self.status = format!("Running {} on {}.", script.name, shown_account(self.anonymous, &client.account()));
+                self.remember_remote_script(&client.account(), &script.id, &script.name);
                 self.runs.push(Running {
                     id,
                     name: script.name.clone(),

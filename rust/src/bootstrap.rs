@@ -11,7 +11,7 @@ use std::{
     process::Command,
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -740,6 +740,8 @@ struct BashApp {
     centered: bool,
     prompt_sized: bool,
     startup_theme: Option<ui::Theme>,
+    splash_remote_at: Option<Instant>,
+    splash_remote_rx: Option<mpsc::Receiver<()>>,
 }
 
 impl eframe::App for BashApp {
@@ -747,6 +749,7 @@ impl eframe::App for BashApp {
         if self.logo.is_none() {
             self.logo = ui::load_logo(ctx);
         }
+        self.poll_splash_remote();
         if self.phase != Phase::Launcher {
             if self.startup_theme.is_none() {
                 let saved = state::BashState::load(&SimbaPaths::new(self.opts.root.clone()).state_file()).theme;
@@ -939,6 +942,49 @@ impl Drop for BashApp {
 }
 
 impl BashApp {
+    fn poll_splash_remote(&mut self) {
+        if self.phase == Phase::Launcher {
+            self.splash_remote_rx = None;
+            return;
+        }
+        if let Some(rx) = &self.splash_remote_rx {
+            match rx.try_recv() {
+                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => self.splash_remote_rx = None,
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+        }
+        let due = self.splash_remote_at.map(|at| at.elapsed() >= Duration::from_secs(8)).unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.splash_remote_at = Some(Instant::now());
+        let root = self.opts.root.clone();
+        let (tx, rx) = mpsc::channel();
+        self.splash_remote_rx = Some(rx);
+        thread::spawn(move || {
+            let paths = SimbaPaths::new(root);
+            let state = state::BashState::load(&paths.state_file());
+            let config = catalog::load_config(&paths.launcher_config());
+            if state.remote_control
+                && !config.license_key.trim().is_empty()
+                && !config.install_id.trim().is_empty()
+            {
+                if let crate::remote::Poll::Command(command) =
+                    crate::remote::poll(&config.license_key, &config.install_id, &crate::remote::Report::default())
+                {
+                    log_line(&format!("remote command {}", command.action));
+                    if command.action == "restart" {
+                        if let Err(error) = profile::restart_runelite() {
+                            log_line(&format!("remote restart: {error}"));
+                        }
+                        crate::remote::ack(&config.license_key, &config.install_id, &command.id);
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+    }
+
     fn answer(&mut self, answer: Answer) {
         if let Some(tx) = &self.answer_tx {
             let _ = tx.send(answer);
@@ -1102,6 +1148,8 @@ pub fn run() {
         centered: false,
         prompt_sized: false,
         startup_theme: None,
+        splash_remote_at: None,
+        splash_remote_rx: None,
     };
     let result = eframe::run_native(
         ui::WINDOW_TITLE,

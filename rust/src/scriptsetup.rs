@@ -57,6 +57,9 @@ pub fn load(configs: &Path, script: &str, account: &str) -> HashMap<String, Stri
                 let antiban = ini_section(&text, &format!("{account}{}", crate::mining::ANTIBAN_SUFFIX));
                 crate::mining::absorb_section(&antiban, &mut values);
             }
+            if spec.kind == Kind::Wood {
+                crate::woodcutting::absorb_section(&section, &mut values);
+            }
             if spec.kind == Kind::Salvage {
                 let boat = ini_section(&text, &format!("{account} Boat Setup"));
                 for key in crate::salvage::BOAT_KEYS {
@@ -118,6 +121,13 @@ pub fn save(configs: &Path, script: &str, account: &str, values: &HashMap<String
             }
         }
     }
+    if spec.kind == Kind::Wood {
+        for (key, value) in crate::woodcutting::extra_pairs(values) {
+            if !owned.iter().any(|(have, _)| have == &key) {
+                owned.push((key, value));
+            }
+        }
+    }
     let pairs: Vec<(&str, String)> = owned.iter().map(|(key, value)| (key.as_str(), value.clone())).collect();
     let mut next = write_section(&existing, &format!("{account}{}", spec.suffix), &pairs);
     if spec.kind == Kind::Mine {
@@ -157,11 +167,12 @@ pub fn validate(script: &str, values: &HashMap<String, String>) -> Result<(), St
         validate_rogues(values)?;
     }
     match spec.kind {
-        Kind::Fish | Kind::Wood | Kind::Cook | Kind::Anvil | Kind::Shop => {
+        Kind::Fish | Kind::Cook | Kind::Anvil | Kind::Shop => {
             if text(values, "Location").is_empty() {
                 return Err("Choose a location.".into());
             }
         }
+        Kind::Wood => crate::woodcutting::validate(values)?,
         Kind::Mine => crate::mining::validate(values)?,
         Kind::FreeMine => validate_free_mine(values)?,
         Kind::Bank => {
@@ -274,7 +285,7 @@ pub fn show(ui: &mut Ui, script: &str, values: &mut HashMap<String, String>) {
         Kind::Fish => fish_page(ui, values),
         Kind::Mine => crate::mining::show(ui, values),
         Kind::FreeMine => free_mine_page(ui, values),
-        Kind::Wood => wood_page(ui, values),
+        Kind::Wood => crate::woodcutting::show(ui, values),
         Kind::Cook => cook_page(ui, values),
         Kind::Anvil => anvil_page(ui, values),
         Kind::Shop => shop_page(ui, values),
@@ -587,6 +598,7 @@ fn fish_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
     }
 }
 
+#[allow(dead_code)] // still used by unit tests after woodcutting moved out
 fn snap_choice(current: &str, options: &[&str]) -> String {
     options
         .iter()
@@ -603,141 +615,6 @@ fn set_flag(values: &mut HashMap<String, String>, key: &str, on: bool) {
 fn store_return(values: &mut HashMap<String, String>, method: &str) {
     for key in ["ReturnMethod", "BankReturnMethod", "FarmReturnMethod", "BirdhouseReturnMethod"] {
         values.insert(key.to_string(), method.to_string());
-    }
-}
-
-/// Fletch list for one tree. Matches AIO Woodcutting AddTreeType, not the location's combined list.
-fn wood_fletch(tree: &str) -> &'static [&'static str] {
-    match tree {
-        "Regular" => &["Arrow shaft", "Shortbow", "Longbow", "Wooden stock"],
-        "Oak" => &["Arrow shaft", "Oak shortbow", "Oak longbow", "Oak stock", "Oak shield"],
-        "Willow" => &["Arrow shaft", "Willow shortbow", "Willow longbow", "Willow stock", "Willow shield"],
-        "Teak" => &["Teak stock"],
-        "Maple" => &["Arrow shaft", "Maple shortbow", "Maple longbow", "Maple stock", "Maple shield"],
-        "Mahogany" => &["Mahogany stock"],
-        "Yew" => &["Arrow shaft", "Yew shortbow", "Yew longbow", "Yew stock", "Yew shield"],
-        "Blisterwood" => &["Blisterwood stake"],
-        "Magic" => &["Arrow shaft", "Magic shortbow", "Magic longbow", "Magic stock", "Magic shield"],
-        "Redwood" => &["Arrow shaft", "Redwood shield", "Redwood hiking staff"],
-        _ => &[],
-    }
-}
-
-fn wood_modes<'a>(spot: &'a Place, tree: &str) -> Vec<&'a str> {
-    let mut modes: Vec<&str> = spot.modes.to_vec();
-    if wood_fletch(tree).is_empty() {
-        modes.retain(|mode| !mode.to_ascii_lowercase().contains("fletch"));
-    }
-    if modes.is_empty() {
-        modes.push("Powercut");
-    }
-    modes
-}
-
-fn wood_player_boost(location: &str, tree: &str) -> bool {
-    if tree.eq_ignore_ascii_case("Regular") {
-        return false;
-    }
-    !matches!(location, "Woodcutting Guild" | "Darkmeyer" | "Fossil Island")
-}
-
-fn wood_forestry(location: &str, tree: &str) -> bool {
-    if matches!(tree, "Regular" | "Blisterwood" | "Arctic pine" | "Camphor" | "Rosewood") {
-        return false;
-    }
-    !matches!(location, "Woodcutting Guild" | "Fossil Island")
-}
-
-fn wood_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
-    let mut names: Vec<&str> = skillcatalog::WOOD.iter().map(|place| place.name).collect();
-    names.sort_by(|left, right| left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase()));
-    let mut location = text(values, "Location");
-    if location.eq_ignore_ascii_case("Ironwood") {
-        location = "Sunbleak Island".to_string();
-    }
-    location = snap_choice(&location, &names);
-    choose(ui, "wc-location", "Location", &mut location, &names);
-    values.insert("Location".into(), location.clone());
-    let Some(spot) = place(skillcatalog::WOOD, &location) else {
-        return;
-    };
-    let mut tree = snap_choice(&text(values, "Tree"), spot.methods);
-    choose(ui, "wc-tree", "Tree", &mut tree, spot.methods);
-    values.insert("Tree".into(), tree.clone());
-    let modes = wood_modes(spot, &tree);
-    let mut mode = snap_choice(&text(values, "Mode"), &modes);
-    choose_tip(
-        ui,
-        "wc-mode",
-        "Mode",
-        "Bank keeps logs. Drop or burn options clear the inventory without banking. Fletch options cut and fletch on the spot.",
-        &mut mode,
-        &modes,
-    );
-    values.insert("Mode".into(), mode.clone());
-    let products = wood_fletch(&tree);
-    if mode.contains("Fletch") && !products.is_empty() {
-        let mut item = snap_choice(&text(values, "FletchItem"), products);
-        choose_tip(ui, "wc-fletch", "Fletch", "Item to fletch from the logs before banking or dropping.", &mut item, products);
-        values.insert("FletchItem".into(), item);
-    } else if products.is_empty() {
-        values.insert("FletchItem".into(), String::new());
-    } else {
-        values.insert("FletchItem".into(), snap_choice(&text(values, "FletchItem"), products));
-    }
-    let stay_allowed = wood_player_boost(&location, &tree);
-    if stay_allowed {
-        checkbox_tip(
-            ui,
-            "Stay near other players",
-            "Prefer chopping near other players when the location allows it.",
-            values,
-            "StayNearPlayers",
-            false,
-        );
-    } else {
-        set_flag(values, "StayNearPlayers", false);
-    }
-    if wood_forestry(&location, &tree) {
-        ui.add_space(8.0);
-        ui.label(RichText::new("Forestry events").strong());
-        checkbox_tip(
-            ui,
-            "Prefer forestry worlds",
-            "Hop only on members Forestry worlds. Timed hops, break hops, and every other hop use that list.",
-            values,
-            "PreferForestryWorlds",
-            false,
-        );
-        checkbox_tip(ui, "Rising Roots", "Chop anima-infused roots when the green tile uptext is fused.", values, "ForestryRisingRoots", true);
-        checkbox_tip(ui, "Beehive", "Build unfinished beehives from logs in the inventory.", values, "ForestryBeehive", true);
-        checkbox_tip(ui, "Enchantment Ritual", "Stand on the green ritual tile.", values, "ForestryRitual", true);
-        checkbox_tip(ui, "Woodcutting Leprechaun", "Stand on the rainbow and keep the luck buff.", values, "ForestryLeprechaun", true);
-        checkbox_tip(ui, "Poachers", "Disarm fox traps until they stop spawning.", values, "ForestryPoachers", true);
-    } else {
-        set_flag(values, "PreferForestryWorlds", false);
-        for key in ["ForestryRisingRoots", "ForestryBeehive", "ForestryRitual", "ForestryLeprechaun", "ForestryPoachers"] {
-            set_flag(values, key, false);
-        }
-    }
-    if location == "Isle of Souls" && tree == "Teak" {
-        checkbox_tip(
-            ui,
-            "Only the two close teaks",
-            "Isle of Souls teak: chop the two trees that stand next to each other.",
-            values,
-            "SoulsCloseTeaks",
-            false,
-        );
-    } else {
-        set_flag(values, "SoulsCloseTeaks", false);
-    }
-    if spot.side && !spot.returns.is_empty() {
-        side_runs(ui, values, "EnableBirdhouseRuns", spot.returns);
-    } else {
-        set_flag(values, "EnableFarmRuns", false);
-        set_flag(values, "EnableBirdhouseRuns", false);
-        store_return(values, "(none)");
     }
 }
 
@@ -1989,19 +1866,19 @@ mod tests {
     fn wood_options_follow_the_location_and_tree() {
         let fossil = place(skillcatalog::WOOD, "Fossil Island").unwrap();
         assert_eq!(fossil.returns, &["Digsite pendant"]);
-        assert!(wood_modes(fossil, "Camphor").iter().all(|mode| !mode.to_ascii_lowercase().contains("fletch")));
-        assert_eq!(wood_fletch("Teak"), &["Teak stock"]);
-        assert!(wood_fletch("Yew").contains(&"Yew shortbow"));
-        assert!(!wood_fletch("Yew").contains(&"Oak shortbow"));
-        assert!(!wood_player_boost("Fossil Island", "Teak"));
-        assert!(wood_player_boost("Seers' Village", "Yew"));
-        assert!(!wood_player_boost("Varrock east", "Regular"));
-        assert!(!wood_forestry("Fossil Island", "Teak"));
-        assert!(!wood_forestry("Woodcutting Guild", "Yew"));
-        assert!(!wood_forestry("Neitiznot", "Arctic pine"));
-        assert!(wood_forestry("Seers' Village", "Maple"));
+        assert_eq!(crate::woodcutting::wood_fletch("Teak"), &["Teak stock"]);
+        assert!(crate::woodcutting::wood_fletch("Yew").contains(&"Yew shortbow"));
+        assert!(!crate::woodcutting::wood_fletch("Yew").contains(&"Oak shortbow"));
+        assert!(!crate::woodcutting::wood_player_boost("Fossil Island", "Teak"));
+        assert!(crate::woodcutting::wood_player_boost("Seers' Village", "Yew"));
+        assert!(!crate::woodcutting::wood_player_boost("Varrock east", "Regular"));
+        assert!(!crate::woodcutting::wood_forestry("Fossil Island", "Teak"));
+        assert!(!crate::woodcutting::wood_forestry("Woodcutting Guild", "Yew"));
+        assert!(!crate::woodcutting::wood_forestry("Neitiznot", "Arctic pine"));
+        assert!(crate::woodcutting::wood_forestry("Seers' Village", "Maple"));
         assert!(!place(skillcatalog::WOOD, "Darkmeyer").unwrap().side);
-        assert_eq!(snap_choice("Yew shortbow", wood_fletch("Oak")), "Arrow shaft");
+        assert!(place(skillcatalog::WOOD, "Hosidius").is_some());
+        assert_eq!(snap_choice("Yew shortbow", crate::woodcutting::wood_fletch("Oak")), "Arrow shaft");
         assert_eq!(snap_choice("Digsite pendant", fossil.returns), "Digsite pendant");
     }
 

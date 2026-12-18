@@ -233,8 +233,6 @@ pub fn runelite_running() -> bool {
     !runelite_pids().is_empty()
 }
 
-/// Force-close every RuneLite process, including child processes, and wait until
-/// none remain. Returns false when one is still alive.
 pub fn close_runelite() -> bool {
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
@@ -250,6 +248,88 @@ pub fn close_runelite() -> bool {
             return runelite_pids().is_empty();
         }
     }
+}
+
+/// Closes the open client, then starts the same RuneLite.exe that was running.
+pub fn restart_runelite() -> Result<(), String> {
+    let exe = find_runelite_exe().ok_or("Could not find RuneLite.exe from the open client.")?;
+    if !close_runelite() {
+        return Err("Could not close RuneLite.".into());
+    }
+    thread::sleep(Duration::from_millis(500));
+    let mut command = Command::new(&exe);
+    if let Some(dir) = exe.parent() {
+        command.current_dir(dir);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "Could not start RuneLite.".to_string())
+}
+
+/// The RuneLite.exe behind the client that is open now.
+fn find_runelite_exe() -> Option<PathBuf> {
+    for pid in runelite_pids() {
+        let path = PathBuf::from(process_image_path(pid));
+        if !path.as_os_str().is_empty() {
+            if is_runelite_exe(&path) {
+                return Some(path);
+            }
+            if let Some(found) = runelite_exe_near(&path) {
+                return Some(found);
+            }
+        }
+    }
+    shortcut_runelite_exe().or_else(default_runelite_exe)
+}
+
+fn is_runelite_exe(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("RuneLite.exe"))
+        && path.is_file()
+}
+
+fn runelite_exe_near(path: &std::path::Path) -> Option<PathBuf> {
+    let mut dir = path.parent().map(|parent| parent.to_path_buf());
+    for _ in 0..8 {
+        let current = dir?;
+        let candidate = current.join("RuneLite.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = current.parent().map(|parent| parent.to_path_buf());
+    }
+    None
+}
+
+fn default_runelite_exe() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let exe = PathBuf::from(local).join("RuneLite").join("RuneLite.exe");
+    if exe.is_file() { Some(exe) } else { None }
+}
+
+/// Start Menu shortcut, for an install that is not under AppData.
+fn shortcut_runelite_exe() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    let lnk = PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("RuneLite")
+        .join("RuneLite.lnk");
+    let bytes = fs::read(lnk).ok()?;
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let needle: Vec<u16> = "RuneLite.exe".encode_utf16().collect();
+    let pos = units.windows(needle.len()).position(|window| window == needle.as_slice())?;
+    let colon = units[..pos].iter().rposition(|unit| *unit == u16::from(b':'))?;
+    if colon == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&units[colon - 1..pos + needle.len()]);
+    let exe = PathBuf::from(path.trim_matches('\u{0}'));
+    if is_runelite_exe(&exe) { Some(exe) } else { None }
 }
 
 fn runelite_pids() -> Vec<u32> {
