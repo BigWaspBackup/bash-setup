@@ -132,6 +132,16 @@ pub fn wood_fletch(tree: &str) -> &'static [&'static str] {
 }
 
 fn modes_for(site: &Site, tree: &str) -> Vec<&'static str> {
+    if let Some(place) = crate::skillcatalog::WOOD.iter().find(|place| place.name == site.name) {
+        let mut modes: Vec<&'static str> = place.modes.to_vec();
+        if wood_fletch(tree).is_empty() {
+            modes.retain(|mode| !mode.to_ascii_lowercase().contains("fletch"));
+        }
+        if modes.is_empty() {
+            modes.push("Powercut");
+        }
+        return modes;
+    }
     let mut modes = vec!["Powercut"];
     if site.has_bank() {
         modes.push("Bank");
@@ -905,6 +915,17 @@ mod tests {
         assert!(super::modes_for(fossil, "Camphor")
             .iter()
             .all(|mode| !mode.to_ascii_lowercase().contains("fletch")));
+        let draynor = site_named("Draynor Village").unwrap();
+        assert!(super::modes_for(draynor, "Willow").contains(&"Bank"));
+        assert!(super::modes_for(draynor, "Willow").contains(&"Fletch and bank"));
+        let seers = site_named("Seers' Village").unwrap();
+        assert!(super::modes_for(seers, "Maple").contains(&"Fletch and bank"));
+        let prif = site_named("Prifddinas").unwrap();
+        assert!(super::modes_for(prif, "Yew").contains(&"Bank"));
+        let rimmington = site_named("Rimmington").unwrap();
+        assert!(!super::modes_for(rimmington, "Willow").contains(&"Bank"));
+        let shore = site_named("The Summer Shore").unwrap();
+        assert!(super::modes_for(shore, "Camphor").contains(&"Bank"));
     }
 
     #[test]
