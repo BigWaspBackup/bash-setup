@@ -573,7 +573,8 @@ fn fish_side(name: &str) -> bool {
 }
 
 fn fish_page(ui: &mut Ui, values: &mut HashMap<String, String>) {
-    let names: Vec<&str> = skillcatalog::FISH.iter().map(|place| place.name).collect();
+    let mut names: Vec<&str> = skillcatalog::FISH.iter().map(|place| place.name).collect();
+    names.sort_by(|left, right| left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase()));
     let mut location = text(values, "Location");
     choose(ui, "fish-location", "Location", &mut location, &names);
     values.insert("Location".into(), location.clone());
@@ -1860,6 +1861,15 @@ mod tests {
         assert_eq!(names.first().copied(), Some("Burgh de Rott"));
         assert_eq!(names[names.len() - 1], "Zanaris");
         assert_ne!(names[0], SMELT_FURNACES[0]);
+    }
+
+    #[test]
+    fn fish_locations_are_alphabetical() {
+        let mut names: Vec<&str> = skillcatalog::FISH.iter().map(|place| place.name).collect();
+        names.sort_by(|left, right| left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase()));
+        assert_eq!(names.first().copied(), Some("Al Kharid"));
+        assert_eq!(names.last().copied(), Some("Zul-Andra"));
+        assert_ne!(names[0], skillcatalog::FISH[0].name);
     }
 
     #[test]
