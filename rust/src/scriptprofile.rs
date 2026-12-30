@@ -110,6 +110,7 @@ struct Farm {
     run_now: bool,
     enable_patches: bool,
     enable_birdhouse: bool,
+    start_location: usize,
 }
 
 #[derive(Clone)]
@@ -202,6 +203,8 @@ const LAMP_SKILLS: &[(&str, &str)] = &[
     ("theiving", "Thieving"),
     ("woodcutting", "Woodcutting"),
 ];
+
+const START_LOCATIONS: [&str; 4] = ["Grand Exchange", "Varrock", "Falador", "Ardougne"];
 
 const HERBS: [&str; 16] = [
     "None", "Guam seed", "Marrentill seed", "Tarromin seed", "Harralander seed", "Ranarr seed", "Toadflax seed",
@@ -1486,13 +1489,23 @@ fn standalone_script_page(ui: &mut egui::Ui, farm: &mut Farm) {
         "Birdhouse runs on Fossil Island. Turn this off to skip birdhouses.",
     );
     ui.add_space(8.0);
-    tip_heading(ui, "Location", "Grand Exchange is the only starting location right now.");
-    ui.add_enabled_ui(false, |ui| {
-        ComboBox::from_id_salt("standalone-start-location")
-            .width(360.0)
-            .selected_text("Grand Exchange")
-            .show_ui(ui, |_| {});
-    });
+    tip_heading(
+        ui,
+        "Location",
+        "Bank used at the start of each run, and the city the script returns to afterwards.",
+    );
+    let selected = START_LOCATIONS
+        .get(farm.start_location)
+        .copied()
+        .unwrap_or(START_LOCATIONS[0]);
+    ComboBox::from_id_salt("standalone-start-location")
+        .width(360.0)
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            for (index, name) in START_LOCATIONS.iter().enumerate() {
+                ui.selectable_value(&mut farm.start_location, index, *name);
+            }
+        });
     ui.add_space(8.0);
     if farm.enable_patches {
         ui.label("Choose the patches on the Farm tab.");
@@ -2022,6 +2035,7 @@ impl Default for Farm {
             run_now: false,
             enable_patches: true,
             enable_birdhouse: true,
+            start_location: 0,
         }
     }
 }
@@ -2056,6 +2070,7 @@ impl Farm {
         farm.run_now = agility::ini_bool(&body, "Run now", false);
         farm.enable_patches = agility::ini_bool(&body, "Enable patches", true);
         farm.enable_birdhouse = agility::ini_bool(&body, "Enable birdhouse", true);
+        farm.start_location = idx(&body, "Starting location", START_LOCATIONS.len());
         farm
     }
 
@@ -2077,7 +2092,7 @@ impl Farm {
             ("Enable patches".into(), simba_bool(self.enable_patches)),
             ("Enable trees".into(), "False".into()),
             ("Enable birdhouse".into(), simba_bool(self.enable_birdhouse)),
-            ("Starting location".into(), "0".into()),
+            ("Starting location".into(), self.start_location.to_string()),
         ];
         for (i, (_, key)) in PATCHES.iter().enumerate() {
             let on = self.patches.get(i).copied().unwrap_or(false);
@@ -2462,6 +2477,23 @@ fn worlds_present(worlds: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn farm_start_location_round_trips() {
+        let text = "[BASH Farm0]\nStarting location=2\n";
+        let farm = Farm::load(text, 0);
+        assert_eq!(farm.start_location, 2);
+        assert_eq!(START_LOCATIONS[farm.start_location], "Falador");
+
+        let dir = std::env::temp_dir().join(format!("bash-farm-start-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("BASHFarmSettings");
+        farm.save(&path, 0).unwrap();
+        let saved = Farm::load(&fs::read_to_string(&path).unwrap(), 0);
+        assert_eq!(saved.start_location, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_world_number_counts_as_a_list() {
